@@ -7707,6 +7707,11 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
                 failure = { ...failure, class: "transport_error" };
               }
               const failureItemId = codexFailureItemId(input.context);
+              const httpStatus =
+                codexErrorHttpStatus(input.failureErrorInfo) ??
+                (failure === previousFailure?.failure
+                  ? codexErrorHttpStatus(previousFailure.errorInfo)
+                  : null);
               return {
                 type: "turn.terminal",
                 driver: CODEX_PROVIDER,
@@ -7719,6 +7724,7 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
                 ),
                 ...(failureItemId === undefined ? {} : { failureItemId }),
                 status: terminalStatus,
+                ...(httpStatus === 429 ? { rateLimited: true } : {}),
                 failure:
                   failure.class === "usage_limit"
                     ? {
