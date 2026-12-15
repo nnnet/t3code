@@ -3843,6 +3843,7 @@ describe("CodexAdapter retries, failure classification, reasoning & media", () =
         "resetAt" in testCase ? testCase.resetAt : null,
       );
       assert.equal(terminal.retry?.attempt, 2);
+      assert.isTrue(terminal.rateLimited);
       assert.equal(
         controller.requests().some((r) => r.method === "account/rateLimits/read"),
         readsAccount,
