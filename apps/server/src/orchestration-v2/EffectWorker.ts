@@ -22,6 +22,7 @@ import {
 } from "../observability/Metrics.ts";
 import * as RunFinalizationService from "./RunFinalizationService.ts";
 import * as ResourceCleanupService from "./ResourceCleanupService.ts";
+import type { LaunchSlot } from "./DelegateLaunches.ts";
 import * as EffectOutbox from "./EffectOutbox.ts";
 import * as ProjectionMaintenance from "./ProjectionMaintenance.ts";
 import * as ProjectionStore from "./ProjectionStore.ts";
@@ -84,7 +85,7 @@ const cannotSettleRun = (cause: Cause.Cause<unknown>) =>
 export interface OrchestrationEffectExecutorV2Shape {
   readonly execute: (
     effect: EffectOutbox.OrchestrationEffectV2,
-    options?: { readonly willRetry: boolean },
+    options?: { readonly willRetry: boolean; readonly launchSlot?: LaunchSlot },
   ) => Effect.Effect<void, OrchestrationEffectExecutionError>;
 }
 
@@ -127,8 +128,9 @@ export const layerExecutor: Layer.Layer<
       effect: EffectOutbox.OrchestrationEffectV2,
       runId: RunId,
       willRetry: boolean,
+      launchSlot?: LaunchSlot,
     ) =>
-      providerTurnStart.start({ threadId: effect.threadId, runId, willRetry }).pipe(
+      providerTurnStart.start({ threadId: effect.threadId, runId, willRetry, launchSlot }).pipe(
         Effect.catchCauseIf(
           (cause) => !willRetry && !Cause.hasInterruptsOnly(cause),
           (cause) =>
@@ -275,7 +277,7 @@ export const layerExecutor: Layer.Layer<
                 ),
               );
           case "provider-turn.start":
-            return startRun(effect, effect.request.runId, willRetry).pipe(
+            return startRun(effect, effect.request.runId, willRetry, options?.launchSlot).pipe(
               Effect.mapError(
                 (cause) =>
                   new OrchestrationEffectExecutionError({
@@ -812,7 +814,7 @@ type RunOnceOptions = Omit<
   Parameters<EffectOutbox.EffectOutboxV2Shape["claimNext"]>[0],
   "workerId"
 > & {
-  readonly onTitleClaimed?: Effect.Effect<unknown>;
+  readonly launchSlot?: LaunchSlot;
 };
 
 export interface OrchestrationEffectWorkerV2Shape {
@@ -945,7 +947,7 @@ export const layerWithOptions = (
 
       // The worker probes for work repeatedly, including when the outbox is empty.
       const runOnce = Effect.fnUntraced(
-        function* ({ onTitleClaimed, ...filter }: RunOnceOptions = {}) {
+        function* ({ launchSlot, ...filter }: RunOnceOptions = {}) {
           const claimExit = yield* Effect.exit(outbox.claimNext({ workerId, ...filter }));
           yield* increment(orchestrationEffectClaimsTotal, {
             result: Exit.isFailure(claimExit)
@@ -982,15 +984,22 @@ export const layerWithOptions = (
               yield* outbox.clearCancellation(effect.id);
               return true;
             }
-            if (effect.request.type === "thread-title.generate" && onTitleClaimed) {
-              yield* onTitleClaimed;
+            if (
+              effect.request.type === "thread-title.generate" &&
+              filter.maxRunningTitleGenerations &&
+              launchSlot
+            ) {
+              yield* launchSlot.release;
             }
             return false;
           }).pipe(Effect.onError((cause) => requeueClaim(effect, cause)));
           if (cancelledBeforeExecution) return true;
 
           const execution = executor
-            .execute(effect, { willRetry: effect.attemptCount < maxAttempts })
+            .execute(effect, {
+              willRetry: effect.attemptCount < maxAttempts,
+              ...(launchSlot && { launchSlot }),
+            })
             .pipe(boundExecution(effect), Effect.as("executed" as const));
           const exit = yield* Effect.exit(Effect.raceFirst(execution, cancellation)).pipe(
             Effect.ensuring(outbox.clearCancellation(effect.id)),
@@ -1135,9 +1144,13 @@ export const runDaemonWithOptions = (options: OrchestrationEffectDaemonOptions =
         while (true) {
           const slot = yield* Deferred.make<"worked" | "idle" | "failed">();
           yield* worker
-            .runOnce(
-              claimLimits && { ...claimLimits, onTitleClaimed: Deferred.succeed(slot, "worked") },
-            )
+            .runOnce({
+              ...claimLimits,
+              launchSlot: {
+                capacity: Math.max(1, concurrency - 1),
+                release: Deferred.succeed(slot, "worked"),
+              },
+            })
             .pipe(
               Effect.map((worked) => (worked ? ("worked" as const) : ("idle" as const))),
               Effect.catchCause((cause) =>
