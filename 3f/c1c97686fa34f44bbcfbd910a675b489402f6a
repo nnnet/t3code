@@ -1,0 +1,18 @@
+.pcc-spec/acceptance.feature
+  h_e36c3d654edcfe 1-6
+.pcc-spec/domain.md
+  h_e36c3d654edcfe 1-10
+Makefile
+  h_e36c3d654edcfe 1-8
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "3fc1c97686fa34f44bbcfbd910a675b489402f6a",
+  "prompts": {},
+  "humans": {
+    "h_e36c3d654edcfe": {
+      "author": "nnnet <21066097+nnnet@users.noreply.github.com>"
+    }
+  }
+}
