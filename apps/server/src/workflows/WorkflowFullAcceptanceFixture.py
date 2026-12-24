@@ -10,6 +10,7 @@ from pathlib import Path
 import resource
 import secrets
 import shutil
+import signal
 import socket
 import subprocess
 import sys
@@ -214,10 +215,10 @@ def read(key, uri, expected=200, headers=None):
 
 
 @contextlib.contextmanager
-def operator_proxy(users):
+def operator_proxy(users, root, release_pending):
     token = secrets.token_hex(24)
     receipts = []
-    profiles = {"a": "a", "shared": "a", "b": "b", "c": "foreign", "revoked": "b"}
+    profiles = {"a": "a", "shared": "a", "b": "b", "c": "foreign", "revoked": "b", "pending": "b"}
 
     def operation(role, op, target):
         account, user, key = users[profiles[role]]
@@ -249,7 +250,7 @@ def operator_proxy(users):
             if not 0 < size < 4096:
                 return self.send_error(400)
             data = json.loads(self.rfile.read(size))
-            if (self.path == "/operation" and set(data) == {"role", "op", "target"}
+            if (self.path in ("/operation", "/tool") and set(data) == {"role", "op", "target"}
                     and data["role"] in profiles):
                 role, op, target = data["role"], data["op"], data["target"]
                 if op == "audit" and target == "project" and role == "b":
@@ -259,6 +260,15 @@ def operator_proxy(users):
                     )}
                 else:
                     reply = operation(role, op, target)
+                    if (self.path == "/tool" and role == "pending" and
+                            (op, target, reply["status"]) == ("read", "shared", 200)):
+                        proof = root / "pending-tool.tmp"
+                        proof.write_text(json.dumps({"role": role, "operation": op, "status": 200,
+                                                     "target": target, "responseReleased": False,
+                                                     "observedAt": time.monotonic()}))
+                        proof.rename(root / "pending-tool.json")
+                        if not release_pending.wait(15):
+                            return self.send_error(504)
             elif (self.path == "/operator" and set(data) == {"role", "allow"}
                   and data["role"] in ("a", "b") and type(data["allow"]) is bool):
                 key = users["north-owner"][2]
@@ -276,7 +286,11 @@ def operator_proxy(users):
             self.send_header("Content-Type", "application/json")
             self.send_header("Content-Length", str(len(body)))
             self.end_headers()
-            self.wfile.write(body)
+            try:
+                self.wfile.write(body)
+            except BrokenPipeError:
+                if data.get("role") != "pending":
+                    raise
 
     with http.server.ThreadingHTTPServer(("127.0.0.1", 0), Proxy) as server:
         thread = threading.Thread(target=server.serve_forever, daemon=True)
@@ -291,7 +305,7 @@ def operator_proxy(users):
             thread.join(timeout=3)
 
 
-def run_matrix(root, markers, proxy, receipts):
+def run_matrix(root, markers, proxy, receipts, release_pending):
     repo = Path(__file__).resolve().parents[4]
     script = Path(__file__).with_suffix(".ts")
     node = repo / ".pcc/tools/node/bin/node"
@@ -307,6 +321,13 @@ def run_matrix(root, markers, proxy, receipts):
               for i in range(1, 8)]
     started = time.monotonic()
     phases = []
+    manifests = {}
+    for label, version, probe in (("pinned-v1", 1, 1), ("pinned-v2", 2, 2), ("changed-v1", 1, 101)):
+        path = root / (label + ".json")
+        serialized = json.dumps({"version": version, "probe": probe}).encode()
+        path.write_bytes(serialized)
+        path.chmod(0o444)
+        manifests[label] = (path, hashlib.sha256(serialized + b"\0" + script.read_bytes()).hexdigest())
 
     def record():
         report = {"matrix": matrix, "workerPhases": phases, "providerReceipts": receipts,
@@ -324,32 +345,44 @@ def run_matrix(root, markers, proxy, receipts):
         log_path = root / (phase + ".log")
         env = {k: v for k, v in os.environ.items()
                if k.startswith("T3_CLAUDE_LOCAL_") or k == "PATH"}
+        label = {"upgrade": "pinned-v2", "changed-build": "changed-v1"}.get(phase, "pinned-v1")
+        manifest, digest = manifests[label]
         env["T3_FULL_ACCEPTANCE_CONTROL"] = json.dumps({
             "root": str(root), "state": str(state), "phase": phase, "prior": prior,
-            "proxy": proxy, "markers": markers,
+            "proxy": proxy, "markers": markers, "definitionPath": str(manifest), "buildDigest": digest,
         })
         with log_path.open("w") as log:
             process = subprocess.Popen([node, script],
-                                       cwd=root, env=env, stdout=log, stderr=subprocess.STDOUT)
+                                       cwd=root, env=env, stdout=log, stderr=subprocess.STDOUT,
+                                       start_new_session=True)
             try:
-                # The worker publishes an atomic native checkpoint receipt before waiting to be killed.
                 deadline = time.monotonic() + 85
-                while not state.is_file() and process.poll() is None and time.monotonic() < deadline:
+                pending = root / "pending-tool.json"
+                def ready():
+                    return state.is_file() and (phase != "before-crash" or pending.is_file())
+                while not ready() and process.poll() is None and time.monotonic() < deadline:
                     time.sleep(0.05)
-                if not state.is_file():
-                    raise AssertionError(f"{phase} published no receipt; see {log_path}")
+                if not ready():
+                    raise AssertionError(f"{phase} published incomplete receipts; see {log_path}")
                 phase_result = json.loads(state.read_text())
                 if phase == "before-crash":
-                    process.kill()
+                    phase_result["pendingTool"] = json.loads(pending.read_text())
+                    observed = phase_result["pendingTool"].pop("observedAt")
+                    if time.monotonic() - observed >= 6:
+                        raise AssertionError("The pending call was not killed before the broker timeout")
+                    os.killpg(process.pid, signal.SIGKILL)
                 code = process.wait(timeout=10)
+                if phase == "before-crash":
+                    release_pending.set()
                 phases.append({"phase": phase, "elapsedMs": round((time.monotonic() - begin) * 1000),
-                               "pid": process.pid, "exit": code, "evidence": str(state)})
+                               "pid": process.pid, "exit": code, "evidence": str(state),
+                               "definition": label, "buildDigest": digest})
                 if code != (-9 if phase == "before-crash" else 0):
                     raise AssertionError(f"{phase} exited with {code}; see {log_path}")
                 return phase_result
             finally:
                 if process.poll() is None:
-                    process.kill()
+                    os.killpg(process.pid, signal.SIGKILL)
                     process.wait(timeout=5)
 
     try:
@@ -358,16 +391,21 @@ def run_matrix(root, markers, proxy, receipts):
             row = matrix[int(key) - 1]
             row.update(outcome="pass", evidence=evidence, failure="")
         upgrade = worker("upgrade", before)
+        changed = worker("changed-build", before)
+        unmarked = worker("unmarked", before)
         rebound = worker("rebind", before)
+        (root / "approval-v1").write_text("operator approves pinned v1 checkpoint only\n")
         rollback = worker("rollback", before)
-        if len({item["pid"] for item in phases}) != 4:
-            raise AssertionError("Expected four distinct workflow worker processes")
+        if len({item["pid"] for item in phases}) != 6:
+            raise AssertionError("Expected six distinct workflow worker processes")
+        assert before["buildDigest"] == rollback["buildDigest"] != changed["buildDigest"]
+        assert upgrade["buildDigest"] != rollback["buildDigest"]
         matrix[0].update(outcome="pass", failure="", evidence=[
-            before["checkpoint"], upgrade, rebound, rollback,
-            "worker version sequence 1 → 2 → 1 → 1 over the same SQLite database",
+            before["checkpoint"], before["pendingTool"], upgrade, changed, unmarked, rebound, rollback,
+            "SIGKILL with committed checkpoint and pending tool call; same pinned build explicitly restored",
         ])
         matrix[1]["evidence"].append(rebound)
-        matrix[5]["evidence"].append(rebound)
+        matrix[5]["evidence"].extend([rebound, unmarked])
     except Exception as error:
         for row in matrix:
             if row["outcome"] == "unproven":
@@ -391,8 +429,12 @@ def main(root):
             "X-OpenViking-User": "reader", "X-OpenViking-Account": "south",
         })
         read(users["b"][2], RESOURCES["own"], 401, {"X-API-Key": "invented-token"})
-        with operator_proxy(users) as (proxy, receipts):
-            run_matrix(root, markers, proxy, receipts)
+        release_pending = threading.Event()
+        with operator_proxy(users, root, release_pending) as (proxy, receipts):
+            try:
+                run_matrix(root, markers, proxy, receipts, release_pending)
+            finally:
+                release_pending.set()
 
 
 if __name__ == "__main__":

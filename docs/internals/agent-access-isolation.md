@@ -21,10 +21,23 @@ per-artifact provenance. It appends a producer's actual reply only after checkin
 edge, the producer's whole scope set and the current run's authorized result. This rule also
 preserves scope across chains of handoffs. A denied branch can use the existing `agent.try` outcome
 while independent steps continue. An exact native activity replay within the live engine receives
-its existing turn and cannot launch another process. A protected run needs a fresh key. Recovery
-requires an explicit durable policy, the original workflow version and principal binding, a
-checkpoint of completed agent receipts, and current authorization before resume. The engine
-refuses recovery of unfinished agent effects and automatic redispatch of protected runs.
+its existing turn and cannot launch another process. A protected run needs a fresh key. Admission
+commits the run and its classification in one SQLite transaction before native dispatch. The
+classification survives removal or replacement of the loaded definition and is checked at native
+handler registration, including cluster journal recovery. The seal includes the workflow version,
+an operator-supplied digest of the pinned build, credential identity, execution roles and grants,
+and the designated checkpoint step. Existing runs with identifiable legacy protected evidence are
+quarantined. An old crash before both classification and any recognizable isolated turn left no
+durable evidence to classify that row from.
+
+Recovery requires the matching durable policy, a failed designated retry checkpoint, completed
+agent receipts, and current ACL checks before loading those receipts. Protected runs skip automatic
+retry, external signals, child dispatch and cleanup handlers. The query service exposes only a
+generic lifecycle summary by ID and excludes protected runs from lists, subject lookups and live
+updates. Synthetic receipts are read by the test operator from private storage. This boundary trusts
+the workflow definition and operator, including ownership of the database and build digest. A
+protected definition must keep its designated retry step safe to repeat and avoid exporting private
+data through arbitrary trusted host code or the ordinary shared workflow key-value service.
 
 [The fixture launcher](../../apps/server/src/process/agentIsolation.ts) uses Bubblewrap with
 mandatory user, mount, PID, IPC, network and UTS isolation. It runs with dropped capabilities, an
@@ -87,7 +100,8 @@ The fixture does not establish recovery or isolation for the normal Claude provi
 
 ## Full acceptance fixture
 
-`make check-acceptance` runs the 91 baseline tests and then the seven-control native scenario.
+`make check-acceptance` runs the baseline, the deterministic protected-admission regression,
+and the seven-control native scenario.
 The pinned OpenViking Python tree runs in a separate sandbox with its own local storage, Unix
 socket, synthetic accounts and account-scoped strict metadata configuration. Its native
 extensions come from the supplied venv. The fixture supplies deterministic vectors for seed
@@ -100,12 +114,18 @@ scenario uses actual tool receipts for handoffs and rechecks the affected produc
 before dispatch, delivery and resume. Native protected child invocation fails closed, while an
 ordinary child completes through the real invocation mechanism.
 
-An owned T3 worker is killed after a completed agent receipt and a persisted pause. The next
-worker runs workflow definition v2 while keeping the v1 run parked. A v1 worker with a rebound
-credential refuses the old checkpoint. Restoring v1 and its original binding still requires a
-live authorization check before the run can complete without repeating the finished agent.
-These are fixture workflow-version changes over one SQLite database. Production binary upgrades,
-the normal Claude adapter and recovery of an interrupted model call are outside the proof.
+The host sends SIGKILL to an owned T3 worker after one run commits a pause and another has an
+actual OpenViking tool request in flight. Separate workers load a serialized v2 definition, another
+v1 build, an ordinary definition with the original name and version, and v1 with a different
+credential binding. Each refuses the original checkpoint. The ordinary definition also refuses
+the old key and signal, and its payload decoder, body and cleanup stay idle. Public reads hide
+protected results even in this worker. The rollback worker uses the original v1 bytes and
+credential binding. The fixture operator approves the designated retry step, then demonstrates
+revoked and restored ACLs. The restored run uses its existing source receipt and launches only
+the recipient. The worker refuses to replay the in-flight call and allows the operator to abandon
+that run. The fixture measures workflow-definition rollout and rollback in one SQLite database.
+Production binaries, the default Claude adapter, and exactly-once completion after an interrupted
+external effect remain outside this proof.
 
 The case directory under `.pcc/runtime/full-acceptance/` keeps `matrix.json`, `matrix.csv`,
 per-process receipts, control outcomes, timings and logs. `latest-run` identifies the newest

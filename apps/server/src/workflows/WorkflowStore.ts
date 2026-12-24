@@ -18,6 +18,7 @@ import * as Option from "effect/Option";
 import * as PubSub from "effect/PubSub";
 import * as Schema from "effect/Schema";
 import * as SqlClient from "effect/sql/SqlClient";
+import type * as Statement from "effect/sql/Statement";
 import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
 
 import * as MilestoneHub from "../milestones/MilestoneHub.ts";
@@ -73,6 +74,21 @@ export interface RunSummaryRow {
 export interface RunRow extends RunSummaryRow {
   readonly input_json: string | null;
 }
+interface RunStart {
+  readonly runId: string;
+  readonly workflow: string;
+  readonly version: number;
+  readonly engineTag: string;
+  readonly idempotencyKey: string;
+  readonly input: Schema.Json;
+  readonly parent?: RunParent | undefined;
+}
+
+export type RunProtection =
+  | { readonly kind: "durable"; readonly seal: string }
+  | { readonly kind: "volatile" | "legacy" };
+
+const admissionPrefix = "engine/protected/admission-v2/";
 const CANCEL_STOP_PASS = "engine/cancel-stop-pass";
 
 interface RunningThread {
@@ -249,15 +265,10 @@ export class WorkflowStore extends Context.Service<
   WorkflowStore,
   {
     readonly changes: PubSub.PubSub<string>;
-    readonly runStarted: (run: {
-      readonly runId: string;
-      readonly workflow: string;
-      readonly version: number;
-      readonly engineTag: string;
-      readonly idempotencyKey: string;
-      readonly input: Schema.Json;
-      readonly parent?: RunParent | undefined;
-    }) => Effect.Effect<void>;
+    readonly runStarted: (run: RunStart) => Effect.Effect<void>;
+    readonly startProtected: (run: RunStart, seal: string | null) => Effect.Effect<boolean>;
+    readonly protection: (runId: string) => Effect.Effect<RunProtection | undefined>;
+    readonly protectedWorkflow: (name: string) => Effect.Effect<boolean>;
     readonly runStatus: (
       runId: string,
       status: "running" | "waiting",
@@ -392,6 +403,7 @@ export class WorkflowStore extends Context.Service<
     readonly protectedCheckpoint: (
       runId: string,
       admission: string,
+      checkpointStep: string,
     ) => Effect.Effect<ReadonlyMap<string, string> | undefined>;
     /** The runs this one directly invoked. */
     readonly children: (
@@ -500,6 +512,10 @@ export class WorkflowStore extends Context.Service<
     readonly mailDelete: (signalId: string) => Effect.Effect<void>;
     readonly mailExpire: Effect.Effect<void>;
     readonly run: (runId: string) => Effect.Effect<RunRow | undefined>;
+    readonly controlRun: (runId: string) => Effect.Effect<RunRow | undefined>;
+    readonly lifecycle: (
+      runId: string,
+    ) => Effect.Effect<Pick<RunRow, "run_id" | "status" | "ended_at"> | undefined>;
     readonly runExists: (runId: string) => Effect.Effect<boolean>;
     /** The run a workflow was started as under `key`, of whichever version. */
     readonly runByKey: (workflow: string, key: string) => Effect.Effect<RunRow | undefined>;
@@ -595,6 +611,23 @@ export interface PlaceRow {
 export const make = Effect.gen(function* () {
   const sql = yield* SqlClient.SqlClient;
   const changes = yield* PubSub.unbounded<string>();
+  const protectedRun = (id: Statement.Fragment) => sql`(
+    EXISTS (SELECT 1 FROM workflow_marks mark WHERE mark.run_id = ${id}
+      AND mark.name GLOB 'engine/protected/*')
+    OR EXISTS (SELECT 1 FROM workflow_steps step WHERE step.run_id = ${id}
+      AND step.thread_id LIKE 't3-isolated:%')
+  )`;
+  const protection = Effect.fn("WorkflowStore.protection")(function* (runId: string) {
+    const [row] = yield* sql<{ name: string | null }>`
+      SELECT (SELECT name FROM workflow_marks WHERE run_id = ${runId}
+        AND name GLOB ${admissionPrefix + "*"} ORDER BY name LIMIT 1) AS name
+      WHERE ${protectedRun(sql`${runId}`)}
+    `.pipe(Effect.orDie);
+    if (row === undefined) return undefined;
+    if (row.name === null) return { kind: "legacy" } as const;
+    const seal = row.name.slice(admissionPrefix.length);
+    return seal === "" ? ({ kind: "volatile" } as const) : ({ kind: "durable", seal } as const);
+  });
   // A write here is bookkeeping for a run the engine already journaled: failing it would park a
   // healthy run, so a database that cannot take it is a defect of the process instead.
   const write = <A, E>(runId: string, effect: Effect.Effect<A, E>) =>
@@ -614,6 +647,15 @@ export const make = Effect.gen(function* () {
         ))`;
   const runColumns = sql`run_id, workflow, idempotency_key, version, engine_tag, title, status, detail, parent_run_id, parent_wait, pauses, held, tags_json, subject_json, started_at, updated_at, ended_at`;
   const summaryColumns = sql`${runColumns}, result_json`;
+  const protectedRow = protectedRun(sql`workflow_runs.run_id`);
+  const controlColumns = sql`run_id, workflow, idempotency_key, version, engine_tag, status,
+    parent_run_id, parent_wait, pauses, held, started_at, updated_at, ended_at,
+    CASE WHEN NOT ${protectedRow} THEN title ELSE '' END AS title,
+    CASE WHEN NOT ${protectedRow} THEN tags_json ELSE '[]' END AS tags_json,
+    CASE WHEN NOT ${protectedRow} THEN subject_json END AS subject_json,
+    CASE WHEN NOT ${protectedRow} THEN detail END AS detail,
+    CASE WHEN NOT ${protectedRow} THEN input_json END AS input_json,
+    CASE WHEN NOT ${protectedRow} THEN result_json END AS result_json`;
   const previewColumns = sql`${runColumns}, COALESCE(
     (SELECT preview_json FROM workflow_run_result_previews WHERE run_id = workflow_runs.run_id),
     result_json
@@ -684,6 +726,7 @@ export const make = Effect.gen(function* () {
     news: WorkflowMilestoneNews,
   ) {
     if (Option.isNone(hub)) return;
+    if ((yield* protection(runId)) !== undefined) return;
     const [run] = yield* sql<Pick<RunRow, "workflow" | "title" | "parent_run_id">>`
       SELECT workflow, title, parent_run_id FROM workflow_runs WHERE run_id = ${runId}
     `.pipe(Effect.orDie);
@@ -827,6 +870,44 @@ export const make = Effect.gen(function* () {
     return given;
   });
 
+  const recordRun = Effect.fn("WorkflowStore.recordRun")(function* (
+    run: RunStart,
+    seal: string | null | undefined,
+  ) {
+    const at = yield* now;
+    const inserted = yield* sql
+      .withTransaction(
+        Effect.gen(function* () {
+          const rows = yield* sql`
+        INSERT INTO workflow_runs (
+          run_id, workflow, version, engine_tag, idempotency_key, title, status, input_json,
+          parent_run_id, parent_wait, started_at, updated_at
+        ) VALUES (
+          ${run.runId}, ${run.workflow}, ${run.version}, ${run.engineTag},
+          ${run.idempotencyKey}, ${`${run.workflow} ${run.idempotencyKey}`}, 'running',
+          ${jsonText(run.input)}, ${run.parent?.runId ?? null}, ${run.parent?.wait ?? null},
+          ${at}, ${at}
+        )
+        ON CONFLICT DO NOTHING
+        RETURNING run_id
+      `;
+          if (rows.length === 0) return false;
+          if (seal !== undefined) {
+            yield* sql`INSERT INTO workflow_marks (run_id, name, count)
+          VALUES (${run.runId}, ${admissionPrefix + (seal ?? "")}, 1)`;
+          }
+          return true;
+        }),
+      )
+      .pipe(Effect.orDie);
+    if (inserted) {
+      yield* PubSub.publish(changes, run.runId);
+      if (seal === undefined)
+        yield* tell(run.runId, run.runId, at, { type: "workflow.run_started" });
+    }
+    return inserted;
+  });
+
   return WorkflowStore.of({
     placeAsked: Effect.fn("WorkflowStore.placeAsked")(function* (place) {
       const asked = yield* sql
@@ -914,25 +995,16 @@ export const make = Effect.gen(function* () {
       FROM workflow_pool_places WHERE state = 'back'
     `.pipe(Effect.orDie),
     changes,
-    runStarted: Effect.fn("WorkflowStore.runStarted")(function* (run) {
-      const at = yield* now;
-      // A start under a key that already has its run changes nothing, and tells nobody.
-      const inserted = yield* sql`
-          INSERT INTO workflow_runs (
-            run_id, workflow, version, engine_tag, idempotency_key, title, status, input_json,
-            parent_run_id, parent_wait, started_at, updated_at
-          ) VALUES (
-            ${run.runId}, ${run.workflow}, ${run.version}, ${run.engineTag},
-            ${run.idempotencyKey}, ${`${run.workflow} ${run.idempotencyKey}`}, 'running',
-            ${jsonText(run.input)}, ${run.parent?.runId ?? null}, ${run.parent?.wait ?? null},
-            ${at}, ${at}
-          )
-          ON CONFLICT DO NOTHING
-          RETURNING run_id
-        `.pipe(Effect.orDie);
-      if (inserted.length === 0) return;
-      yield* PubSub.publish(changes, run.runId);
-      yield* tell(run.runId, run.runId, at, { type: "workflow.run_started" });
+    runStarted: Effect.fn("WorkflowStore.runStarted")((run) =>
+      recordRun(run, undefined).pipe(Effect.asVoid),
+    ),
+    startProtected: recordRun,
+    protection,
+    protectedWorkflow: Effect.fn("WorkflowStore.protectedWorkflow")(function* (name) {
+      const rows = yield* sql`SELECT 1 FROM workflow_runs
+        WHERE workflow = ${name} AND ${protectedRun(sql`workflow_runs.run_id`)} LIMIT 1
+      `.pipe(Effect.orDie);
+      return rows.length > 0;
     }),
     runStatus: Effect.fn("WorkflowStore.runStatus")(function* (runId, status, detail) {
       const at = yield* now;
@@ -1266,6 +1338,7 @@ export const make = Effect.gen(function* () {
       `.pipe(Effect.orDie);
     }),
     mailDeliver: Effect.fn("WorkflowStore.mailDeliver")(function* (signalId, runId, name, woke) {
+      if (yield* protection(runId)) return "gone" as const;
       const outcome = yield* sql
         .withTransaction(
           Effect.gen(function* () {
@@ -1354,6 +1427,7 @@ export const make = Effect.gen(function* () {
             WHERE workflow = ${workflow} AND status = 'skipped' AND parent_run_id IS NULL
               AND (started_at, rowid) < (${newest.started_at}, ${newest.id})
               AND ended_at IS NOT NULL AND engine_pruned_at IS NOT NULL
+              AND NOT ${protectedRun(sql`r.run_id`)}
               AND NOT EXISTS (SELECT 1 FROM workflow_runs c WHERE c.parent_run_id = r.run_id)
             ORDER BY started_at, rowid LIMIT ${limit - deleted}
           `).map((row) => row.run_id);
@@ -1387,6 +1461,7 @@ export const make = Effect.gen(function* () {
       SELECT c.* FROM workflow_runs c
       CROSS JOIN workflow_runs p ON p.run_id = c.parent_run_id
       WHERE c.ended_at IS NULL AND p.status = 'cancelled'
+        AND NOT ${protectedRun(sql`c.run_id`)} AND NOT ${protectedRun(sql`p.run_id`)}
     `.pipe(Effect.orDie),
     unfinished: sql<{ workflow: string; version: number | bigint }>`
       SELECT workflow, version FROM workflow_runs WHERE ended_at IS NULL
@@ -1397,7 +1472,7 @@ export const make = Effect.gen(function* () {
       Effect.orDie,
     ),
     everyRun: Effect.fn("WorkflowStore.everyRun")(function* (status) {
-      return yield* sql<RunRow>`SELECT * FROM workflow_runs WHERE status = ${status}`.pipe(
+      return yield* sql<RunRow>`SELECT ${controlColumns} FROM workflow_runs WHERE status = ${status}`.pipe(
         Effect.orDie,
       );
     }),
@@ -1418,11 +1493,19 @@ export const make = Effect.gen(function* () {
     protectedCheckpoint: Effect.fn("WorkflowStore.protectedCheckpoint")(function* (
       runId,
       admission,
+      checkpointStep,
     ) {
       const sealed = yield* sql`
-        SELECT 1 FROM workflow_marks WHERE run_id = ${runId} AND name = ${admission}
+        SELECT 1 FROM workflow_marks WHERE run_id = ${runId} AND name = ${admissionPrefix + admission}
       `;
       if (sealed.length !== 1) return undefined;
+      const ready = yield* sql`
+        SELECT 1 FROM workflow_steps WHERE run_id = ${runId} AND name = ${checkpointStep}
+          AND kind = 'step' AND status = 'failed'
+          AND NOT EXISTS (SELECT 1 FROM workflow_steps
+            WHERE run_id = ${runId} AND status = 'running')
+      `;
+      if (ready.length !== 1) return undefined;
       const steps = yield* sql<Pick<StepRow, "name" | "status" | "thread_id" | "result_json">>`
         SELECT name, status, thread_id, result_json FROM workflow_steps
         WHERE run_id = ${runId} AND kind = 'agent'
@@ -1442,6 +1525,7 @@ export const make = Effect.gen(function* () {
       const columns = result === "preview" ? previewColumns : summaryColumns;
       const rows = yield* sql<RunSummaryRow>`
         SELECT ${columns} FROM workflow_runs WHERE parent_run_id = ${runId}
+        AND NOT ${protectedRow}
         ${state === "unfinished" ? sql`AND ended_at IS NULL` : sql``}
       `.pipe(Effect.orDie);
       return result === "preview" ? yield* cacheResultPreviews(rows) : rows;
@@ -1515,6 +1599,7 @@ export const make = Effect.gen(function* () {
         FROM workflow_runs r
         LEFT JOIN workflow_steps s ON s.run_id = r.run_id AND s.name = ${step}
         WHERE r.status = 'cancelled' AND ${sql.in("r.engine_tag", tags)}
+          AND NOT ${protectedRun(sql`r.run_id`)}
           AND (s.status IS NULL OR (s.status != 'completed' AND s.attempts < ${tries}))
       `.pipe(Effect.orDie);
     }),
@@ -1526,7 +1611,7 @@ export const make = Effect.gen(function* () {
           WHERE status = 'running' AND name != ${except}
         ) s
         CROSS JOIN workflow_runs r ON r.run_id = s.run_id
-        WHERE r.status = 'cancelled'
+        WHERE r.status = 'cancelled' AND NOT ${protectedRun(sql`r.run_id`)}
       `.pipe(Effect.orDie);
     }),
     // CROSS JOIN keeps the few open waits outside: SQLite would otherwise read every run.
@@ -1534,6 +1619,7 @@ export const make = Effect.gen(function* () {
       SELECT c.* FROM workflow_waits w
       CROSS JOIN workflow_runs c ON c.parent_run_id = w.run_id AND c.parent_wait = w.name
       WHERE w.signalled_at IS NULL AND c.ended_at IS NOT NULL
+        AND NOT ${protectedRun(sql`c.run_id`)} AND NOT ${protectedRun(sql`w.run_id`)}
     `.pipe(Effect.orDie),
     stepThread: Effect.fn("WorkflowStore.stepThread")(
       function* (runId, name, threadId, environment, turnId) {
@@ -1673,10 +1759,13 @@ export const make = Effect.gen(function* () {
     counts: sql<{ questions: number; paused: number; active: number; total: number }>`
       SELECT
         (SELECT COUNT(*) FROM workflow_waits
-          WHERE request_json IS NOT NULL AND signalled_at IS NULL) AS questions,
-        (SELECT COUNT(*) FROM workflow_runs WHERE status = 'paused') AS paused,
-        (SELECT COUNT(*) FROM workflow_runs WHERE ended_at IS NULL) AS active,
-        (SELECT COUNT(*) FROM workflow_runs) AS total
+          WHERE request_json IS NOT NULL AND signalled_at IS NULL
+            AND NOT ${protectedRun(sql`workflow_waits.run_id`)}) AS questions,
+        (SELECT COUNT(*) FROM workflow_runs WHERE status = 'paused'
+          AND NOT ${protectedRun(sql`workflow_runs.run_id`)}) AS paused,
+        (SELECT COUNT(*) FROM workflow_runs WHERE ended_at IS NULL
+          AND NOT ${protectedRun(sql`workflow_runs.run_id`)}) AS active,
+        (SELECT COUNT(*) FROM workflow_runs WHERE NOT ${protectedRun(sql`workflow_runs.run_id`)}) AS total
     `.pipe(
       Effect.orDie,
       Effect.map((rows) => ({
@@ -1704,7 +1793,9 @@ export const make = Effect.gen(function* () {
     }),
     requests: sql<WaitRow>`
       SELECT ${waitColumns} FROM workflow_waits
-      WHERE request_json IS NOT NULL AND signalled_at IS NULL ORDER BY opened_at, run_id, name
+      WHERE request_json IS NOT NULL AND signalled_at IS NULL
+        AND NOT ${protectedRun(sql`workflow_waits.run_id`)}
+      ORDER BY opened_at, run_id, name
     `.pipe(Effect.orDie),
     requestsOf: Effect.fn("WorkflowStore.requestsOf")(function* (runIds) {
       if (runIds.length === 0) return [];
@@ -1712,6 +1803,7 @@ export const make = Effect.gen(function* () {
         SELECT ${waitColumns} FROM workflow_waits
         WHERE run_id IN (SELECT value FROM json_each(${jsonText([...new Set(runIds)])}))
           AND request_json IS NOT NULL AND signalled_at IS NULL
+          AND NOT ${protectedRun(sql`workflow_waits.run_id`)}
         ORDER BY opened_at, run_id, name
       `.pipe(Effect.orDie);
     }),
@@ -1721,15 +1813,18 @@ export const make = Effect.gen(function* () {
         SELECT ${previewColumns} FROM workflow_runs
         WHERE run_id IN (SELECT value FROM json_each(${jsonText([...new Set(runIds)])}))
           AND (status = 'paused' OR run_id IN (${openQuestionRuns}))
+          AND NOT ${protectedRun(sql`workflow_runs.run_id`)}
         ORDER BY started_at DESC, rowid DESC
       `.pipe(Effect.orDie, Effect.flatMap(cacheResultPreviews));
     }),
     waitingOnPerson: sql<{ runs: number; questions: number }>`
       SELECT
         (SELECT COUNT(*) FROM workflow_runs
-          WHERE status = 'paused' OR run_id IN (${openQuestionRuns})) AS runs,
+          WHERE (status = 'paused' OR run_id IN (${openQuestionRuns}))
+            AND NOT ${protectedRun(sql`workflow_runs.run_id`)}) AS runs,
         (SELECT COUNT(*) FROM workflow_waits
-          WHERE request_json IS NOT NULL AND signalled_at IS NULL) AS questions
+          WHERE request_json IS NOT NULL AND signalled_at IS NULL
+            AND NOT ${protectedRun(sql`workflow_waits.run_id`)}) AS questions
     `.pipe(
       Effect.orDie,
       Effect.map((rows) => ({
@@ -1764,6 +1859,9 @@ export const make = Effect.gen(function* () {
         .pipe(Effect.orDie);
     }),
     mailNext: Effect.fn("WorkflowStore.mailNext")(function* (addresses, passed = new Set()) {
+      for (const address of addresses) {
+        if ("runId" in address && (yield* protection(address.runId))) return undefined;
+      }
       const at = yield* now;
       // One query, so a newer signal to one address does not go before an older one to another.
       // The first `passed.size + 1` rows hold at least one that was not passed.
@@ -1808,6 +1906,19 @@ export const make = Effect.gen(function* () {
       );
       return rows[0];
     }),
+    controlRun: Effect.fn("WorkflowStore.controlRun")(function* (runId) {
+      const [row] = yield* sql<RunRow>`
+        SELECT ${controlColumns} FROM workflow_runs WHERE run_id = ${runId}
+      `.pipe(Effect.orDie);
+      return row;
+    }),
+    lifecycle: Effect.fn("WorkflowStore.lifecycle")(function* (runId) {
+      const [row] = yield* sql<
+        Pick<RunRow, "run_id" | "status" | "ended_at">
+      >`SELECT run_id, status, ended_at
+        FROM workflow_runs WHERE run_id = ${runId}`.pipe(Effect.orDie);
+      return row;
+    }),
     runExists: Effect.fn("WorkflowStore.runExists")(function* (runId) {
       const rows = yield* sql`SELECT 1 FROM workflow_runs WHERE run_id = ${runId}`.pipe(
         Effect.orDie,
@@ -1833,7 +1944,7 @@ export const make = Effect.gen(function* () {
     }),
     runByKey: Effect.fn("WorkflowStore.runByKey")(function* (workflow, key) {
       const rows = yield* sql<RunRow>`
-        SELECT * FROM workflow_runs WHERE workflow = ${workflow} AND idempotency_key = ${key}
+        SELECT ${controlColumns} FROM workflow_runs WHERE workflow = ${workflow} AND idempotency_key = ${key}
         ORDER BY started_at LIMIT 1
       `.pipe(Effect.orDie);
       return rows[0];
@@ -1856,6 +1967,7 @@ export const make = Effect.gen(function* () {
           : sql`EXISTS (SELECT 1 FROM workflow_waits w WHERE w.run_id = r.run_id AND ${open(kind)})`;
       // Only the filters given, so SQLite can use an index for them.
       const where = sql.and([
+        sql`NOT ${protectedRun(sql`r.run_id`)}`,
         ...(filter.workflow === undefined ? [] : [sql`workflow = ${filter.workflow}`]),
         ...(filter.status === undefined ? [] : [sql`status = ${filter.status}`]),
         // A range, not LIKE, which would read `%` and `_` in a key as patterns.
@@ -1910,24 +2022,28 @@ export const make = Effect.gen(function* () {
                 SELECT * FROM (
                   SELECT ${columns}, rowid AS start_order FROM workflow_runs
                   WHERE NOT (status = 'skipped' AND parent_run_id IS NULL)
+                    AND NOT ${protectedRun(sql`workflow_runs.run_id`)}
                   ORDER BY started_at DESC, rowid DESC LIMIT 500
                 )
                 UNION ALL
                 SELECT * FROM (
                   SELECT ${columns}, rowid AS start_order FROM workflow_runs
                   WHERE status = 'skipped' AND parent_run_id IS NULL
+                    AND NOT ${protectedRun(sql`workflow_runs.run_id`)}
                   ORDER BY started_at DESC, rowid DESC LIMIT 500
                 )
                 UNION
                 SELECT * FROM (
                   SELECT ${columns}, rowid AS start_order FROM workflow_runs
-                  WHERE status = 'paused' OR run_id IN (${openQuestionRuns})
+                  WHERE (status = 'paused' OR run_id IN (${openQuestionRuns}))
+                    AND NOT ${protectedRun(sql`workflow_runs.run_id`)}
                   ORDER BY started_at DESC, rowid DESC LIMIT ${WAITING_LISTED}
                 )
               ) ORDER BY started_at DESC, start_order DESC
             `
           : sql<RunSummaryRow>`
               SELECT ${columns} FROM workflow_runs WHERE status = ${status}
+                AND NOT ${protectedRun(sql`workflow_runs.run_id`)}
               ORDER BY started_at DESC, rowid DESC LIMIT 500
             `
       ).pipe(Effect.orDie);

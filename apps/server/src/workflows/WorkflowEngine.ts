@@ -53,6 +53,7 @@ import {
   engineTag,
   engineWorkflow,
   layerDefinition,
+  StepFailed,
   text,
   wakeOf,
   type Woke,
@@ -210,17 +211,44 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
     endedAt: row.ended_at,
   });
   const requireRun = Effect.fn("WorkflowEngine.requireRun")(function* (runId: string) {
-    const row = yield* store.run(runId);
+    const row = yield* store.controlRun(runId);
     if (row === undefined) return yield* new WorkflowRunNotFoundError({ runId });
     return row;
   });
-  const send = (wait: WorkflowStore.WaitRow, value: typeof Woke.Type) =>
-    withEngine(
+  const redactedRun = (
+    row: Pick<WorkflowStore.RunRow, "run_id" | "status" | "ended_at">,
+  ): WorkflowStore.WorkflowRun => ({
+    runId: row.run_id,
+    workflow: "protected",
+    version: 0,
+    title: "Protected workflow",
+    status: row.status,
+    detail: null,
+    result: null,
+    pauses: 0,
+    retired: false,
+    resumesAt: null,
+    parentRunId: null,
+    parentStep: null,
+    startedAt: "1970-01-01T00:00:00.000Z",
+    updatedAt: "1970-01-01T00:00:00.000Z",
+    endedAt: row.ended_at === null ? null : "1970-01-01T00:00:00.000Z",
+  });
+  const canWake = (runId: string) =>
+    store
+      .protection(runId)
+      .pipe(
+        Effect.map((protection) => protection === undefined || access?.admitted(runId) === true),
+      );
+  const send = Effect.fnUntraced(function* (wait: WorkflowStore.WaitRow, value: typeof Woke.Type) {
+    if (!(yield* canWake(wait.run_id))) return;
+    yield* withEngine(
       DurableDeferred.succeed(wakeOf(wait.name), {
         token: wait.token as DurableDeferred.Token,
         value,
       }),
     );
+  });
   // Runs being resumed now: ref-counted so overlapping resumes and pool handoffs
   // keep the sweep from taking a resuming run for paused.
   const resuming = new Map<string, number>();
@@ -242,6 +270,7 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
   });
 
   const wakeClaimed = Effect.fnUntraced(function* (runId: string) {
+    if (!(yield* canWake(runId))) return;
     for (const wait of yield* store.waitsClaimed(runId)) {
       yield* wake(wait, WorkflowStore.jsonValue(wait.woke_json ?? "null") as typeof Woke.Type);
     }
@@ -251,6 +280,7 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
   // reload stops them at once and the next engine picks the turns up from their open waits.
   const watchingTurns = new Set<string>();
   const seeTurn = Effect.fn("WorkflowEngine.seeTurn")(function* (wait: WorkflowStore.WaitRow) {
+    if (!(yield* canWake(wait.run_id))) return;
     const id = `${wait.run_id}/${wait.name}`;
     // Taken before the first yield: the wait's own step and the sweep can both ask at once.
     if (watchingTurns.has(id)) return;
@@ -292,20 +322,18 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
 
   // A start cut off between its row and the engine left a run nothing executes. Executing one
   // the engine has is a no-op.
-  const dispatch = (row: WorkflowStore.RunRow) => {
+  const dispatch = Effect.fnUntraced(function* (row: WorkflowStore.RunRow) {
     const engine = byTag.get(row.engine_tag);
-    if (engine === undefined || row.input_json === null || row.workflow === access?.workflow) {
-      return Effect.void;
-    }
-    return withEngine(
+    if (engine === undefined || row.input_json === null || (yield* store.protection(row.run_id)))
+      return;
+    yield* withEngine(
       engine.execute(
         { idempotencyKey: row.idempotency_key, input: WorkflowStore.jsonValue(row.input_json) },
         { discard: true },
       ),
     );
-  };
-  const protectedAdmission = (seal: string, version: string) =>
-    `engine/protected/${version}/${seal}`;
+  });
+  const protectedAdmission = (seal: string, version: string) => `${version}/${seal}`;
   const dispatched = new Set<string>();
   const handingOver = new Map<string, Deferred.Deferred<void>>();
   // A cancel's interrupt finds nothing the engine has not got yet, so a cancel waits for a
@@ -321,7 +349,8 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
       handingOver.set(runId, handedOver);
       return restore(
         Effect.gen(function* () {
-          const now = yield* store.run(runId);
+          const protectedRun = yield* store.protection(runId);
+          const now = yield* protectedRun === undefined ? store.run(runId) : store.lifecycle(runId);
           if (now === undefined || now.ended_at !== null) return false;
           yield* execute;
           return true;
@@ -354,9 +383,8 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
       }
       const [definition, engine] = found;
       const isolated = access?.workflow === name ? access : undefined;
-      if (options.parent !== undefined && access !== undefined) {
-        const parent = yield* store.run(options.parent.runId);
-        if (isolated !== undefined || parent?.workflow === access.workflow) {
+      if (options.parent !== undefined) {
+        if (isolated !== undefined || (yield* store.protection(options.parent.runId))) {
           return yield* new WorkflowInputError({
             problem: "An isolated run must start on its own and cannot invoke a child.",
           });
@@ -365,6 +393,11 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
       // A key is one run of the workflow: the engine's own id also counts the version, so a
       // start after a new version would otherwise begin the same work again.
       const other = Effect.fnUntraced(function* (earlier: WorkflowStore.RunRow) {
+        if (yield* store.protection(earlier.run_id)) {
+          return yield* new WorkflowInputError({
+            problem: "An isolated run requires a fresh key.",
+          });
+        }
         if (
           options.parent !== undefined &&
           (earlier.parent_run_id !== options.parent.runId ||
@@ -378,8 +411,16 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
         return { runId: earlier.run_id };
       });
       const earlier = yield* store.runByKey(name, options.idempotencyKey);
-      if (isolated !== undefined && earlier !== undefined) {
+      if (
+        earlier !== undefined &&
+        (isolated !== undefined || (yield* store.protection(earlier.run_id)))
+      ) {
         return yield* new WorkflowInputError({ problem: "An isolated run requires a fresh key." });
+      }
+      if (isolated === undefined && (yield* store.protectedWorkflow(name))) {
+        return yield* new WorkflowInputError({
+          problem: "Protected workflow requires its configured access policy.",
+        });
       }
       // An ended run's journal may be pruned, so executing it again would start the work over.
       if (
@@ -409,7 +450,7 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
       // The row is written first, with who waits for it: the run's own first step writes the same
       // row without that, and whichever write lands first is the one that stays.
       const runId = yield* engine.executionId(payload);
-      yield* store.runStarted({
+      const admission = {
         runId,
         workflow: definition.name,
         version: definition.version,
@@ -417,10 +458,29 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
         idempotencyKey: options.idempotencyKey,
         input: payload.input,
         parent: options.parent,
-      });
+      };
+      if (isolated === undefined) {
+        yield* store.runStarted(admission);
+      } else {
+        const seal =
+          isolated.seal === undefined
+            ? null
+            : protectedAdmission(isolated.seal, admission.engineTag);
+        if (!(yield* store.startProtected(admission, seal))) {
+          return yield* new WorkflowInputError({
+            problem: "An isolated run requires a fresh key.",
+          });
+        }
+      }
       // The key is unique, so the row holding it is the run, even one another version started.
       const holder = yield* store.runByKey(name, options.idempotencyKey);
-      if (holder !== undefined && holder.run_id !== runId) return yield* other(holder);
+      if (
+        holder !== undefined &&
+        (holder.run_id !== runId ||
+          (isolated === undefined && (yield* store.protection(holder.run_id))))
+      ) {
+        return yield* other(holder);
+      }
       if (earlier === undefined && options.subject !== undefined) {
         yield* subjectSet(store, runId, options.subject);
       }
@@ -430,16 +490,13 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
         isolated === undefined
           ? execute
           : Effect.gen(function* () {
-              if (isolated.seal !== undefined) {
-                yield* store.mark(runId, protectedAdmission(isolated.seal, engineTag(definition)));
-              }
               isolated.admit(runId);
               yield* execute;
             }),
       );
       if (options.parent !== undefined) {
         // The key named a run that someone else started: it would never tell this parent.
-        const row = yield* store.run(runId);
+        const row = yield* store.controlRun(runId);
         if (
           row?.parent_run_id !== options.parent.runId ||
           row.parent_wait !== options.parent.wait
@@ -453,8 +510,10 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
     },
   );
 
-  const latestDefinitions = [...new Set(registered.map(([definition]) => definition.name))].map(
-    (name) => latest(name)![0],
+  const latestDefinitions = yield* Effect.filter(
+    [...new Set(registered.map(([definition]) => definition.name))].map((name) => latest(name)![0]),
+    (definition) =>
+      store.protectedWorkflow(definition.name).pipe(Effect.map((protectedName) => !protectedName)),
   );
   // A daily schedule saved under an id that followed its spelling keeps that id, for its next
   // time and for the keys of its runs: a time it has started is then not started again.
@@ -709,12 +768,14 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
   const fireWatches = Effect.gen(function* () {
     const now = DateTime.toEpochMillis(yield* DateTime.now);
     for (const wait of yield* store.watches) {
+      if (!(yield* canWake(wait.run_id))) continue;
       const watched = WorkflowStore.jsonValue(wait.watch_json ?? "null");
       // An agent's turn is watched by a fiber of its own, started again here after a reload.
       if (typeof watched === "object" && watched !== null && "agent" in watched) {
         yield* seeTurn(wait);
         continue;
       }
+      if (yield* store.protection(wait.run_id)) continue;
       const id = `watch:${wait.run_id}/${wait.name}`;
       const last = lookedAt.get(id);
       if (last !== undefined && now - last < Duration.toMillis(LOOK_EVERY)) continue;
@@ -852,19 +913,37 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
   ) {
     const row = yield* requireRun(runId);
     const engine = byTag.get(row.engine_tag);
+    const protection = yield* store.protection(runId);
     if (engine === undefined) {
+      if (protection !== undefined) {
+        return yield* new WorkflowInputError({
+          problem: "An isolated run cannot be resumed with this workflow version.",
+        });
+      }
       return yield* new WorkflowNotRegisteredError({ workflow: row.engine_tag });
     }
-    if (row.ended_at !== null) return;
-    if (row.workflow === access?.workflow) {
-      if (access.seal === undefined || row.status !== "paused" || pause !== undefined) {
+    if (row.ended_at !== null) {
+      if (protection !== undefined) {
+        return yield* new WorkflowInputError({
+          problem: "An ended isolated run cannot be resumed.",
+        });
+      }
+      return;
+    }
+    let checkpoint: ReadonlyMap<string, string> | undefined;
+    if (protection !== undefined) {
+      if (
+        row.workflow !== access?.workflow ||
+        protection.kind !== "durable" ||
+        access.seal === undefined ||
+        access.checkpointStep === undefined ||
+        row.status !== "paused" ||
+        pause !== undefined
+      ) {
         return yield* new WorkflowInputError({ problem: "An isolated run cannot be resumed." });
       }
-      const saved = yield* store.protectedCheckpoint(
-        runId,
-        protectedAdmission(access.seal, row.engine_tag),
-      );
-      if (saved === undefined) {
+      const admission = protectedAdmission(access.seal, row.engine_tag);
+      if (protection.seal !== admission) {
         return yield* new WorkflowInputError({
           problem: "The isolated run has no compatible protected checkpoint.",
         });
@@ -872,13 +951,19 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
       yield* access.checkResume.pipe(
         Effect.mapError((error) => new WorkflowInputError({ problem: error.reason })),
       );
-      const current = yield* store.run(runId);
+      const saved = yield* store.protectedCheckpoint(runId, admission, access.checkpointStep);
+      if (saved === undefined) {
+        return yield* new WorkflowInputError({
+          problem: "The isolated run has no complete protected checkpoint.",
+        });
+      }
+      const current = yield* store.controlRun(runId);
       if (current?.status !== "paused" || current.updated_at !== row.updated_at) {
         return yield* new WorkflowInputError({
           problem: "The isolated run changed during recovery authorization.",
         });
       }
-      access.admit(runId, saved);
+      checkpoint = saved;
     }
     holdResuming(runId);
     const resumed = yield* Effect.gen(function* () {
@@ -887,12 +972,13 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
       if (row.status === "paused") {
         const unpaused = yield* store.runUnpaused(
           runId,
-          pause === undefined
+          pause === undefined && protection === undefined
             ? undefined
-            : { pauses: Number(pause.pauses), updatedAt: pause.updated_at },
+            : { pauses: Number((pause ?? row).pauses), updatedAt: (pause ?? row).updated_at },
         );
-        if (!unpaused && pause !== undefined) return false;
+        if (!unpaused && (pause !== undefined || protection !== undefined)) return false;
       }
+      if (checkpoint !== undefined) access?.admit(runId, checkpoint);
       // The places its pause gave up come back first, in its old turn.
       if (yield* store.placesBack(runId)) {
         yield* placesFreed;
@@ -926,6 +1012,7 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
   /** A run the engine holds as failed while its row says it goes on: paused, after all. */
   const reconcile = Effect.fn("WorkflowEngine.reconcile")(function* (row: WorkflowStore.RunRow) {
     if (resuming.has(row.run_id)) return;
+    if ((yield* store.protection(row.run_id)) && !access?.admitted(row.run_id)) return;
     const engine = byTag.get(row.engine_tag);
     if (engine === undefined) return;
     // Resumed already, and held back until it has its places again or its engine is resumed.
@@ -935,7 +1022,6 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
     // No result may be a start cut off before the engine got it: once a process is enough,
     // but a dispatch that failed is tried again by the next sweep.
     if (Option.isNone(result) && !dispatched.has(row.run_id)) {
-      if (row.workflow === access?.workflow) return;
       if (yield* handOver(row.run_id, dispatch(row))) dispatched.add(row.run_id);
       return;
     }
@@ -965,6 +1051,7 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
     row: WorkflowStore.RunRow,
     first = false,
   ) {
+    if (yield* store.protection(row.run_id)) return;
     const definition = definitionByTag.get(row.engine_tag);
     if (definition?.onEnd === undefined || ending.has(row.run_id)) return;
     const onEnd = definition.onEnd;
@@ -1052,12 +1139,14 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
 
   const sweep: Workflows["Service"]["sweep"] = Effect.gen(function* () {
     for (const wait of yield* store.waitsPastDeadline) {
+      if (!(yield* canWake(wait.run_id))) continue;
       const woke = { expired: true, value: null };
       if (yield* store.waitSignalled(wait.run_id, wait.name, woke)) yield* wake(wait, woke);
     }
     // A claim whose wake a crash swallowed: the wake is made again. Waking twice is harmless.
     for (const wait of yield* store.waitsToWake) {
       if (wait.woke_json === null) continue;
+      if (!(yield* canWake(wait.run_id))) continue;
       yield* wake(wait, WorkflowStore.jsonValue(wait.woke_json) as typeof Woke.Type);
     }
     // Places a pause or an end gave back, and places whose wake a crash swallowed.
@@ -1113,7 +1202,7 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
     }
     // A run can move between statuses during these reads, so confirm it has ended.
     for (const runId of possiblyEnded) {
-      const row = yield* store.run(runId);
+      const row = yield* store.lifecycle(runId);
       if (row === undefined || row.ended_at !== null) dispatched.delete(runId);
     }
     yield* prune(at);
@@ -1156,25 +1245,30 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
         : ""
     }`;
   };
-  const summaries = [...new Set(registered.map(([definition]) => definition.name))].flatMap(
-    (name) => {
-      const found = latest(name);
-      return found === undefined
-        ? []
-        : [
-            {
-              name,
-              version: found[0].version,
-              triggers: found[0].triggers.map(triggerText),
-              ...(Object.keys(found[0].asks).length === 0
-                ? {}
-                : {
-                    asks: Object.entries(found[0].asks).map(([kind, label]) => ({ kind, label })),
-                  }),
-            },
-          ];
-    },
+  const visibleDefinitions = yield* Effect.filter(
+    [...new Set(registered.map(([definition]) => definition.name))],
+    (name) =>
+      name === access?.workflow
+        ? Effect.succeed(false)
+        : store.protectedWorkflow(name).pipe(Effect.map((protectedName) => !protectedName)),
   );
+  const summaries = visibleDefinitions.flatMap((name) => {
+    const found = latest(name);
+    return found === undefined
+      ? []
+      : [
+          {
+            name,
+            version: found[0].version,
+            triggers: found[0].triggers.map(triggerText),
+            ...(Object.keys(found[0].asks).length === 0
+              ? {}
+              : {
+                  asks: Object.entries(found[0].asks).map(([kind, label]) => ({ kind, label })),
+                }),
+          },
+        ];
+  });
   const watch: Workflows["Service"]["watch"] = Stream.unwrap(
     Effect.gen(function* () {
       // Subscribed before the first look, so a change in between is not missed.
@@ -1330,6 +1424,18 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
     options: Parameters<Workflows["Service"]["signal"]>[2],
     source: "signal" | "grant" | { readonly questionToken: string } = "signal",
   ): Effect.fn.Return<"delivered" | "buffered" | "already_delivered", WorkflowInputError> {
+    const inaccessible = new WorkflowInputError({
+      problem: "Protected workflow does not accept external signals.",
+    });
+    if (source !== "grant") {
+      if (
+        "runId" in address
+          ? yield* store.protection(address.runId)
+          : yield* store.protectedWorkflow(address.workflow)
+      ) {
+        return yield* inaccessible;
+      }
+    }
     // A sender's retry of a signal that already woke a wait is not a second signal.
     if (yield* store.signalSeen(options.id)) return "already_delivered" as const;
     const valueJson = WorkflowStore.jsonText(value);
@@ -1350,6 +1456,11 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
         return "already_delivered" as const;
       }
       if (wait === undefined) break;
+      if (
+        source === "grant" ? !(yield* canWake(wait.run_id)) : yield* store.protection(wait.run_id)
+      ) {
+        return yield* inaccessible;
+      }
       // Looked at on the wait itself: a queue step is written before its wait opens, so one
       // that opened since the sender was checked is still seen here.
       if (source !== "grant" && (yield* store.queuesForPlace(wait.run_id, wait.name))) {
@@ -1389,6 +1500,12 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
     while (true) {
       const late = yield* store.waitAt(address);
       if (late === undefined) return "buffered" as const;
+      if (
+        source === "grant" ? !(yield* canWake(late.run_id)) : yield* store.protection(late.run_id)
+      ) {
+        yield* store.mailDelete(options.id);
+        return yield* inaccessible;
+      }
       // A queue that opened while this was being kept: the signal is dropped, not left for it.
       if (yield* store.queuesForPlace(late.run_id, late.name)) {
         yield* store.mailDelete(options.id);
@@ -1423,6 +1540,11 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
   );
   const answer: Workflows["Service"]["answer"] = Effect.fn("Workflows.answer")(
     function* (runId, name, value, answeredBy) {
+      if (yield* store.protection(runId)) {
+        return yield* new WorkflowInputError({
+          problem: "Protected workflow does not accept external answers.",
+        });
+      }
       const wait = yield* store.waitAt({ runId, wait: name });
       // Answered already, or never asked: kept, it would answer whatever asks there next.
       if (wait === undefined || wait.request_json === null) return;
@@ -1441,6 +1563,11 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
   );
   const withdraw: Workflows["Service"]["withdraw"] = Effect.fn("Workflows.withdraw")(
     function* (runId, name, options) {
+      if (yield* store.protection(runId)) {
+        return yield* new WorkflowInputError({
+          problem: "Protected workflow does not accept external withdrawals.",
+        });
+      }
       yield* requireRun(runId);
       const wait = yield* store.waitAt({ runId, wait: name });
       // Only a question: a plain wait is something a run sleeps on, not something it asked.
@@ -1462,6 +1589,7 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
     const valueJson = WorkflowStore.jsonText(value);
     let woken = 0;
     for (const wait of yield* store.waitsOn(address.channel, address.workflow)) {
+      if (yield* store.protection(wait.run_id)) continue;
       const schema = WorkflowStore.jsonValue(wait.schema_json) as Record<string, Schema.Json>;
       // A wait this value does not fit was not waiting for it; the others are still woken.
       if (Result.isFailure(yield* checkOutput(schema, valueJson))) continue;
@@ -1474,9 +1602,12 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
   });
   /** Tell the run that invoked this one, if one did, how it ended. */
   const ended = Effect.fn("WorkflowEngine.ended")(function* (runId: string) {
-    const row = yield* store.run(runId);
+    if (yield* store.protection(runId)) {
+      if (access !== undefined) yield* access.forget(runId);
+      return;
+    }
+    const row = yield* store.controlRun(runId);
     if (row === undefined || row.ended_at === null) return;
-    if (row.workflow === access?.workflow) yield* access.forget(runId);
     if (row.parent_run_id === null || row.parent_wait === null) return;
     yield* signal(
       { runId: row.parent_run_id, wait: row.parent_wait },
@@ -1532,6 +1663,7 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
         (row) =>
           Effect.gen(function* () {
             if (row.ended_at === null || cancelling.has(row.run_id)) return;
+            if (yield* store.protection(row.run_id)) return;
             const engine = byTag.get(row.engine_tag);
             if (engine !== undefined) yield* withEngine(engine.interrupt(row.run_id));
             yield* stopSteps(row.run_id);
@@ -1547,6 +1679,7 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
   ) {
     const runId = row.run_id;
     if (row.ended_at !== null || cancelling.has(runId)) return;
+    const protectedRun = (yield* store.protection(runId)) !== undefined;
     const engine = byTag.get(row.engine_tag);
     cancelling.add(runId);
     const cleanup = yield* Effect.gen(function* () {
@@ -1557,14 +1690,24 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
       // midway: the engine would go on with a cancelled run, or its parent wait forever.
       const endedNow = yield* Effect.uninterruptible(
         Effect.gen(function* () {
-          if (!(yield* store.runEnded(runId, "cancelled", reason ?? null, null))) return false;
-          if (engine !== undefined) yield* withEngine(engine.interrupt(runId));
+          if (
+            !(yield* store.runEnded(
+              runId,
+              "cancelled",
+              protectedRun ? null : (reason ?? null),
+              null,
+            ))
+          )
+            return false;
+          if (engine !== undefined && (!protectedRun || access?.admitted(runId))) {
+            yield* withEngine(engine.interrupt(runId));
+          }
           yield* ended(runId);
           yield* placesFreed;
           return true;
         }),
       );
-      if (!endedNow || !stopNow) return undefined;
+      if (!endedNow || !stopNow || protectedRun) return undefined;
       yield* stopSteps(runId);
       // What this run invoked was part of it.
       yield* Effect.forEach(
@@ -1625,6 +1768,7 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
     cancel: (runId, reason) => cancel(runId, reason),
     withdraw,
     list: Effect.fn("WorkflowEngine.list")(function* (filter) {
+      if (filter.before !== undefined && (yield* store.protection(filter.before))) return [];
       if (filter.before !== undefined && !(yield* store.runExists(filter.before))) {
         return yield* Effect.die(new Error(`runs' \`before\` names no run: ${filter.before}.`));
       }
@@ -1661,6 +1805,11 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
     cancel,
     withdraw,
     get: Effect.fn("Workflows.get")(function* (runId) {
+      if (yield* store.protection(runId)) {
+        const row = yield* store.lifecycle(runId);
+        if (row === undefined) return yield* new WorkflowRunNotFoundError({ runId });
+        return { run: redactedRun(row), references: [], questions: [], steps: [] };
+      }
       const row = yield* requireRun(runId);
       const steps = yield* store.steps(runId);
       const children = yield* store.children(runId, "all", "preview");
@@ -1687,7 +1836,10 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
     }),
     list: Effect.fn("Workflows.list")(function* (filter) {
       if (filter?.before !== undefined || filter?.limit !== undefined) {
-        if (filter.before !== undefined && !(yield* store.runExists(filter.before))) {
+        if (
+          filter.before !== undefined &&
+          (!(yield* store.runExists(filter.before)) || (yield* store.protection(filter.before)))
+        ) {
           return yield* new WorkflowInputError({
             problem: `No run ${filter.before} to list after.`,
           });
@@ -1758,8 +1910,27 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
       // Subscribed before the first look, so a change in between is not missed.
       const changes = yield* PubSub.subscribe(store.changes);
       while (true) {
-        const row = yield* store.run(runId);
-        if (row !== undefined && done(toRun(row))) return toRun(row);
+        const protectedRun = yield* store.protection(runId);
+        // This is an in-process wait, with no RPC or agent route. The volatile test launcher
+        // reads its own legacy receipts while the matching policy is installed.
+        const row =
+          protectedRun === undefined ||
+          (protectedRun.kind === "volatile" && access !== undefined && access.seal === undefined)
+            ? yield* store
+                .run(runId)
+                .pipe(
+                  Effect.map((row) =>
+                    row === undefined
+                      ? undefined
+                      : protectedRun === undefined || row.workflow === access?.workflow
+                        ? toRun(row)
+                        : redactedRun(row),
+                  ),
+                )
+            : yield* store
+                .lifecycle(runId)
+                .pipe(Effect.map((row) => (row === undefined ? undefined : redactedRun(row))));
+        if (row !== undefined && done(row)) return row;
         yield* Effect.repeat(PubSub.take(changes), { until: (changed) => changed === runId });
       }
     }, Effect.scoped),
@@ -1790,9 +1961,44 @@ const engineLayer = (
   const registered = definitions.map(
     (definition) => [definition, engineWorkflow(definition)] as const,
   );
-  const layerDefinitions = Layer.mergeAll(
-    Layer.empty,
-    ...registered.map(([definition, engine]) => layerDefinition(definition, engine)),
+  const layerDefinitions = Layer.unwrap(
+    Effect.map(WorkflowStore.WorkflowStore, (admissionStore) =>
+      Layer.mergeAll(
+        Layer.empty,
+        ...registered.map(([definition, engine]) => {
+          const marked = Object.hasOwn(definition, WorkflowAccessPolicy.protectedWorkflow);
+          // Cluster replay can enter a registered handler without going through Workflows.start.
+          // Check the durable classification before the definition decodes its input or runs code.
+          const toLayer: EngineWorkflow["toLayer"] = (execute) =>
+            engine.toLayer((payload, runId) =>
+              Effect.gen(function* () {
+                const protection = yield* admissionStore.protection(runId);
+                if (marked || protection !== undefined) {
+                  const matches =
+                    marked &&
+                    access?.workflow === definition.name &&
+                    access.admitted(runId) &&
+                    ((protection?.kind === "volatile" && access.seal === undefined) ||
+                      (protection?.kind === "durable" &&
+                        protection.seal === `${engineTag(definition)}/${access.seal}`));
+                  if (!matches || (yield* admissionStore.lifecycle(runId))?.ended_at !== null) {
+                    return yield* new StepFailed({
+                      step: "admission",
+                      reason: "Protected workflow execution is not admitted.",
+                    });
+                  }
+                }
+                return yield* execute(payload, runId);
+              }),
+            );
+          const guarded = new Proxy(engine, {
+            get: (target, property, receiver) =>
+              property === "toLayer" ? toLayer : Reflect.get(target, property, receiver),
+          });
+          return layerDefinition(definition, guarded);
+        }),
+      ),
+    ),
   );
   const workflows = Layer.effect(Workflows, make(registered, access)).pipe(
     Layer.provide(layerDefinitions),
@@ -1845,6 +2051,8 @@ export const layer = (
     access === undefined ||
     protectedDefinitions.length !== 1 ||
     protectedDefinitions[0]?.name !== access.workflow ||
+    protectedDefinitions[0]?.onEnd !== undefined ||
+    protectedDefinitions[0]?.triggers.length !== 0 ||
     definitions.filter((definition) => definition.name === access.workflow).length !== 1
   ) {
     return Layer.effect(

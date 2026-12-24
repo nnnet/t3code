@@ -141,7 +141,7 @@ class InferenceBroker(http.server.BaseHTTPRequestHandler):
         connection = http.client.HTTPConnection("127.0.0.1", knowledge["port"], timeout=8)
         try:
             connection.request(
-                "POST", "/operation", json.dumps({**data, "role": knowledge["role"]}),
+                "POST", "/tool", json.dumps({**data, "role": knowledge["role"]}),
                 {"Content-Type": "application/json", "Authorization": "Bearer " + knowledge["token"]},
             )
             with connection.getresponse() as response:

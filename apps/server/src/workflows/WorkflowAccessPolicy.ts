@@ -33,6 +33,8 @@ interface WorkflowAccessConfig {
   readonly steps: ReadonlyMap<string, StepBinding>;
   readonly durable?: {
     readonly revision: string;
+    readonly buildDigest: string;
+    readonly checkpointStep: string;
     readonly principals: ReadonlyMap<string, string>;
     readonly authorize: (
       role: string,
@@ -74,6 +76,9 @@ export function make(config: WorkflowAccessConfig, isolation: AgentIsolation) {
     ...config.durable,
     principals: new Map(config.durable.principals),
   };
+  if (durable !== undefined && !/^[a-f0-9]{64}$/.test(durable.buildDigest)) {
+    throw new Error("Durable workflow access requires a trusted SHA-256 build digest.");
+  }
   const seal =
     durable === undefined
       ? undefined
@@ -81,6 +86,8 @@ export function make(config: WorkflowAccessConfig, isolation: AgentIsolation) {
           workflow,
           project,
           durable.revision,
+          durable.buildDigest,
+          durable.checkpointStep,
           [...roles],
           [...steps],
           [...durable.principals],
@@ -166,7 +173,10 @@ function bind(
     yield* check(binding.role, "dispatch");
     const existing = run.turns.get(step);
     if (existing === null) return yield* denied("Isolated handoff was denied.");
-    if (existing !== undefined || run.replies.has(step)) return turn;
+    if (existing !== undefined || run.replies.has(step)) {
+      yield* checkHandoff(binding);
+      return active.get(runId) === run ? turn : yield* denied("Isolated run is no longer active.");
+    }
 
     // The policy owns every byte of the prompt except the replies from authorized producers.
     const sections = [binding.brief];
@@ -240,19 +250,31 @@ function bind(
         const [runId = "", ...parts] = turn.threadId.slice(ISOLATED_TURN.length).split("/");
         const step = parts.join("/");
         const binding = steps.get(step);
+        const run = active.get(runId);
         const pending = turnFor(turn.threadId);
-        const saved = active.get(runId)?.replies.get(step);
+        const saved = run?.replies.get(step);
         const reply = pending
           ? Deferred.await(pending.reply)
           : saved === undefined
             ? undefined
             : Effect.succeed(saved);
-        if (turn.environment !== undefined || turn.turnId !== turn.threadId || !binding || !reply) {
+        if (
+          turn.environment !== undefined ||
+          turn.turnId !== turn.threadId ||
+          !run ||
+          !binding ||
+          !reply
+        ) {
           return Effect.fail(denied("Isolated turn has no result in the current run."));
         }
         return reply.pipe(
           Effect.tap(() => check(binding.role, "result")),
           Effect.tap(() => checkHandoff(binding)),
+          Effect.tap(() =>
+            active.get(runId) === run
+              ? Effect.void
+              : Effect.fail(denied("Isolated run is no longer active.")),
+          ),
           Effect.map((reply): AgentResult => ({ ending: "completed", detail: "", reply })),
         );
       }),
@@ -274,6 +296,8 @@ function bind(
   return {
     workflow,
     seal,
+    checkpointStep: durable?.checkpointStep,
+    admitted: (runId: string) => active.has(runId),
     admit(runId: string, saved?: ReadonlyMap<string, string>) {
       if (!active.has(runId)) active.set(runId, { turns: new Map(), replies: new Map(saved) });
     },

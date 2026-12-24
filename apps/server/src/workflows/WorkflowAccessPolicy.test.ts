@@ -7,12 +7,14 @@ import * as Exit from "effect/Exit";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Schema from "effect/Schema";
+import * as Stream from "effect/Stream";
 
 import * as SqlitePersistence from "../persistence/Sqlite.ts";
 import * as AgentIsolation from "../process/agentIsolation.ts";
 import * as WorkflowAccessPolicy from "./WorkflowAccessPolicy.ts";
-import { WorkflowAgents } from "./WorkflowAgents.ts";
+import { WorkflowAgentError, WorkflowAgents } from "./WorkflowAgents.ts";
 import * as WorkflowEngine from "./WorkflowEngine.ts";
+import * as Store from "./WorkflowStore.ts";
 import { workflow } from "./workflow.ts";
 import { agent } from "./workflowAgent.ts";
 import { Workflows } from "./Workflows.ts";
@@ -99,6 +101,100 @@ const definition = WorkflowAccessPolicy.protect(
 const ordinary = workflow("ordinary", { version: 1, payload: Schema.Struct({}) }, () =>
   agent("dispatch", { project: "ordinary-project", brief: "ordinary user brief" }).pipe(
     Effect.map(({ value }) => value),
+  ),
+);
+
+it.live("keeps an interrupted protected admission quarantined under an unmarked definition", () =>
+  Effect.gen(function* () {
+    let touched = 0;
+    const trap = Effect.sync(() => {
+      touched++;
+    });
+    const impostor = workflow(
+      WORKFLOW,
+      {
+        version: 1,
+        payload: Schema.Struct({
+          marker: Schema.String.pipe(
+            Schema.check(
+              Schema.makeFilter(() => {
+                touched++;
+                return undefined;
+              }),
+            ),
+          ),
+        }),
+        onEnd: () => trap,
+      },
+      () => trap,
+    );
+    const admission = {
+      runId: "protected-interrupted-admission",
+      workflow: WORKFLOW,
+      engineTag: `${WORKFLOW}@1`,
+      version: 1,
+      idempotencyKey: "old-protected-key",
+      input: { marker: RESTRICTED },
+    };
+    yield* Effect.gen(function* () {
+      const store = yield* Store.WorkflowStore;
+      const seal = `${admission.engineTag}/${"a".repeat(64)}`;
+      expect(yield* store.startProtected(admission, seal)).toBe(true);
+      yield* store.runStarted({ ...admission, input: { marker: "ordinary" } });
+      expect(yield* store.startProtected(admission, "later-seal")).toBe(false);
+      expect(yield* store.protection(admission.runId)).toEqual({ kind: "durable", seal });
+      expect((yield* store.run(admission.runId))?.input_json).toContain(RESTRICTED);
+    }).pipe(Effect.provide(Store.layer));
+    yield* Effect.gen(function* () {
+      const workflows = yield* Workflows;
+      const runId = admission.runId;
+      const replay = yield* Effect.flip(workflows.start(WORKFLOW, admission.input, admission));
+      expect(replay.message).toMatch(/fresh key/);
+      const fresh = yield* Effect.flip(
+        workflows.start(WORKFLOW, admission.input, { idempotencyKey: "new" }),
+      );
+      expect(fresh.message).toMatch(/configured access policy/);
+      const resumed = yield* Effect.flip(workflows.resume(runId));
+      expect(resumed.message).toMatch(/cannot be resumed/);
+      yield* Effect.flip(workflows.signal({ runId, wait: "any" }, RESTRICTED, { id: "injected" }));
+      yield* workflows.sweep;
+      const firstView = yield* workflows.get(runId);
+      expect(firstView).toMatchObject({
+        run: { workflow: "protected", version: 0, status: "running", detail: null, result: null },
+        references: [],
+        questions: [],
+        steps: [],
+      });
+      expect(JSON.stringify(yield* workflows.list())).not.toContain(runId);
+      expect(JSON.stringify(yield* workflows.watch.pipe(Stream.runHead))).not.toContain(runId);
+      yield* workflows.cancel(runId, RESTRICTED);
+      yield* workflows.sweep;
+      const cancelled = yield* workflows.get(runId);
+      expect(cancelled.run.status).toBe("cancelled");
+      expect(JSON.stringify(cancelled)).not.toContain(RESTRICTED);
+      expect(touched).toBe(0);
+    }).pipe(
+      Effect.provide(WorkflowEngine.layer([impostor])),
+      Effect.provideService(WorkflowAgents, {
+        start: () =>
+          trap.pipe(
+            Effect.andThen(
+              Effect.fail(new WorkflowAgentError({ reason: "unexpected agent start" })),
+            ),
+          ),
+        result: () =>
+          trap.pipe(
+            Effect.andThen(
+              Effect.fail(new WorkflowAgentError({ reason: "unexpected agent result" })),
+            ),
+          ),
+        interrupt: () => trap.pipe(Effect.as("ended" as const)),
+      }),
+    );
+  }).pipe(
+    Effect.provide(SqlitePersistence.layerMemory),
+    Effect.scoped,
+    Effect.provide(Layer.mergeAll(NodeCrypto.layer, NodeServices.layer)),
   ),
 );
 

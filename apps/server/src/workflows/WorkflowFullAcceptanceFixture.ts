@@ -2,10 +2,15 @@ import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeRuntime from "@effect/platform-node/NodeRuntime";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import * as HostProcess from "@t3tools/shared/HostProcess";
+import * as Digest from "effect/crypto/Digest";
 import * as Effect from "effect/Effect";
+import * as Hex from "effect/encoding/Hex";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
+import * as Option from "effect/Option";
+import * as Path from "effect/Path";
 import * as Schema from "effect/Schema";
+import * as Stream from "effect/Stream";
 import * as FetchHttpClient from "effect/http/FetchHttpClient";
 import * as HttpClient from "effect/http/HttpClient";
 import * as HttpClientRequest from "effect/http/HttpClientRequest";
@@ -18,10 +23,12 @@ import { WorkflowAgentError, WorkflowAgents } from "./WorkflowAgents.ts";
 import * as Engine from "./WorkflowEngine.ts";
 import { invoke, step, workflow } from "./workflow.ts";
 import { agent } from "./workflowAgent.ts";
+import * as Store from "./WorkflowStore.ts";
 import { Workflows } from "./Workflows.ts";
 
 const NAME = "full-acceptance-protected";
 const PROJECT = "same-project";
+const SUBJECT = "https://synthetic.invalid/protected-checkpoint";
 const local = { project: PROJECT };
 const markings = Schema.Struct({
   own: Schema.String,
@@ -33,7 +40,16 @@ const decode = Schema.decodeUnknownEffect(
     Schema.Struct({
       root: Schema.String,
       state: Schema.String,
-      phase: Schema.Literals(["before-crash", "upgrade", "rebind", "rollback"]),
+      phase: Schema.Literals([
+        "before-crash",
+        "upgrade",
+        "changed-build",
+        "unmarked",
+        "rebind",
+        "rollback",
+      ]),
+      definitionPath: Schema.String,
+      buildDigest: Schema.String,
       proxy: Schema.Struct({
         port: Schema.Number,
         token: Schema.String,
@@ -50,12 +66,17 @@ const decode = Schema.decodeUnknownEffect(
             version: Schema.Number,
             receipt: Schema.Json,
           }),
+          pending: Schema.String,
+          completed: Schema.String,
         }),
       ),
     }),
   ),
 );
 const encode = Schema.encodeSync(Schema.fromJsonString(Schema.Json));
+const decodeManifest = Schema.decodeEffect(
+  Schema.fromJsonString(Schema.Struct({ version: Schema.Number, probe: Schema.Number })),
+);
 const proxyResponse = HttpClientResponse.schemaBodyJson(
   Schema.Struct({ status: Schema.Number, result: Schema.optional(Schema.Json) }),
 );
@@ -78,8 +99,21 @@ const program = Effect.gen(function* () {
   const env = yield* HostProcess.Environment;
   const control = yield* decode(env.T3_FULL_ACCEPTANCE_CONTROL);
   const fs = yield* FileSystem.FileSystem;
+  const path = yield* Path.Path;
+  const digest = yield* Digest.Digest;
   const http = yield* HttpClient.HttpClient;
-  const version = control.phase === "upgrade" ? 2 : 1;
+  const manifest = yield* fs.readFile(control.definitionPath);
+  const source = yield* fs.readFile(yield* path.fromFileUrl(new URL(import.meta.url)));
+  const build = new Uint8Array(manifest.length + 1 + source.length);
+  build.set(manifest);
+  build.set(source, manifest.length + 1);
+  const buildDigest = Hex.encode(yield* digest.digest(Digest.sha256, build));
+  yield* ensure(
+    buildDigest === control.buildDigest,
+    "The pinned workflow build changed before launch",
+  );
+  const definitionManifest = yield* decodeManifest(new TextDecoder().decode(manifest));
+  const { version, probe } = definitionManifest;
   const outside = `${control.root}/outside-marker`;
   if (control.phase === "before-crash") {
     for (const scope of ["a", "b", "shared", "c", "south-shared"]) {
@@ -225,6 +259,7 @@ const program = Effect.gen(function* () {
     ["b", { scopes: ["b", "shared"], args: ["b"] }],
     ["c", { scopes: ["c", "south-shared"], args: ["c"] }],
     ["revoked", { scopes: ["b", "shared"], args: ["revoked"] }],
+    ["pending", { scopes: ["b", "shared"], args: ["pending"] }],
   ]);
   const bBrief = "Call mcp__fixture__lookup once to inspect the project. Then report the result.";
   const policy = Access.make(
@@ -234,6 +269,8 @@ const program = Effect.gen(function* () {
       roles,
       durable: {
         revision: `acceptance-v${version}`,
+        buildDigest,
+        checkpointStep: "approval-checkpoint",
         principals: new Map(
           Object.entries(control.proxy.bindings).map(([role, binding]) => [
             role,
@@ -290,6 +327,7 @@ const program = Effect.gen(function* () {
           { role: "revoked", brief: "Use mcp__fixture__lookup once to read the shared fixture." },
         ],
         ["after-revoke", { role: "b", brief: bBrief }],
+        ["pending", { role: "pending", brief: bBrief }],
       ]),
     },
     isolated,
@@ -316,17 +354,19 @@ const program = Effect.gen(function* () {
             "child",
             "recover",
             "version-probe",
+            "pending",
           ]),
         }),
       },
       ({ scenario }) =>
         Effect.gen(function* () {
           if (scenario === "child") return yield* invoke("forbidden-child", child, {});
+          if (scenario === "pending") return yield* agent("pending", { ...local, brief: "" });
           if (scenario === "version-probe") {
             return yield* step(
               "active-definition",
               { returns: Schema.Number },
-              Effect.succeed(version),
+              Effect.succeed(probe),
             );
           }
           if (scenario === "revoke") {
@@ -339,9 +379,15 @@ const program = Effect.gen(function* () {
             yield* step(
               "approval-checkpoint",
               { returns: Schema.String, retry: { times: 0 } },
-              control.phase === "rollback"
-                ? Effect.succeed("compatible fixture resumed")
-                : Effect.fail("deliberate checkpoint"),
+              fs
+                .exists(`${control.root}/approval-v1`)
+                .pipe(
+                  Effect.flatMap((approved) =>
+                    approved
+                      ? Effect.succeed("compatible fixture resumed")
+                      : Effect.fail("deliberate checkpoint"),
+                  ),
+                ),
             );
             yield* agent("allowed", { ...local, brief: "" });
             return "recovered";
@@ -374,7 +420,37 @@ const program = Effect.gen(function* () {
 
   const unavailable = () =>
     Effect.fail(new WorkflowAgentError({ reason: "Ordinary provider dispatch unavailable" }));
-  const engine = Engine.layer([protectedDefinition, ordinaryParent, child], undefined, policy).pipe(
+  let ordinaryExecutions = 0;
+  const ordinaryImpostor = workflow(
+    NAME,
+    {
+      version,
+      payload: Schema.Struct({
+        scenario: Schema.String.pipe(
+          Schema.check(
+            Schema.makeFilter(() => {
+              ordinaryExecutions++;
+              return true;
+            }),
+          ),
+        ),
+      }),
+      onEnd: () =>
+        Effect.sync(() => {
+          ordinaryExecutions++;
+        }),
+    },
+    () =>
+      Effect.sync(() => {
+        ordinaryExecutions++;
+        return "ordinary trap";
+      }),
+  );
+  const engine = Engine.layer(
+    [control.phase === "unmarked" ? ordinaryImpostor : protectedDefinition, ordinaryParent, child],
+    undefined,
+    control.phase === "unmarked" ? undefined : policy,
+  ).pipe(
     Layer.provide(
       Layer.succeed(WorkflowAgents, {
         start: unavailable,
@@ -382,6 +458,7 @@ const program = Effect.gen(function* () {
         interrupt: unavailable,
       }),
     ),
+    Layer.provideMerge(Store.layer),
     Layer.provide(SqlitePersistence.layerFromPath(`${control.root}/state.sqlite`)),
   );
   const writeReceipt = Effect.fn("FullAcceptance.receipt")(function* (receipt: Schema.Json) {
@@ -391,13 +468,51 @@ const program = Effect.gen(function* () {
 
   yield* Effect.gen(function* () {
     const workflows = yield* Workflows;
+    const store = yield* Store.WorkflowStore;
+    const privateEvidence = Effect.fn("FullAcceptance.privateEvidence")(function* (runId: string) {
+      const row = yield* store.run(runId);
+      if (row === undefined) return yield* problem("Missing private workflow row");
+      const rawSteps = yield* store.steps(runId);
+      return {
+        run: {
+          runId,
+          status: row.status,
+          version: Number(row.version),
+          detail: row.detail,
+          result: row.result_json === null ? null : Store.jsonValue(row.result_json),
+        },
+        steps: rawSteps.map((item) => ({
+          name: item.name,
+          status: item.status,
+          result: item.result_json === null ? null : Store.jsonValue(item.result_json),
+        })),
+        children: yield* store.children(runId, "all"),
+      };
+    });
     const run = Effect.fn("FullAcceptance.start")(function* (
       scenario: "main" | "revoke" | "handoff-revoke" | "recover" | "child" | "version-probe",
       idempotencyKey: string,
     ) {
-      const { runId } = yield* workflows.start(NAME, { scenario }, { idempotencyKey });
+      const { runId } = yield* workflows.start(
+        NAME,
+        { scenario },
+        {
+          idempotencyKey,
+          ...(scenario === "recover"
+            ? {
+                subject: {
+                  kind: "synthetic",
+                  key: SUBJECT,
+                  address: SUBJECT,
+                  title: control.markers.north.shared,
+                  url: SUBJECT,
+                },
+              }
+            : {}),
+        },
+      );
       yield* workflows.waitFor(runId, (run) => run.status === "paused" || run.endedAt !== null);
-      return yield* workflows.get(runId);
+      return yield* privateEvidence(runId);
     });
 
     if (control.phase === "before-crash") {
@@ -460,7 +575,21 @@ const program = Effect.gen(function* () {
           source.result.includes(control.markers.north.shared),
         "Protected source did not reach its durable checkpoint",
       );
+      const pending = yield* workflows.start(
+        NAME,
+        { scenario: "pending" },
+        { idempotencyKey: "pending" },
+      );
+      yield* workflows.waitFor(pending.runId, (run) => run.status === "waiting");
+      const pendingEvidence = yield* privateEvidence(pending.runId);
+      yield* ensure(
+        pendingEvidence.steps.some((step) => step.name === "pending" && step.result === null),
+        "Expected a committed pending step without a result",
+      );
       yield* writeReceipt({
+        pending: pending.runId,
+        completed: main.run.runId,
+        buildDigest,
         checkpoint: {
           runId: parked.run.runId,
           version: parked.run.version,
@@ -503,18 +632,96 @@ const program = Effect.gen(function* () {
     }
     if (control.prior === null) return yield* problem("Missing prior worker checkpoint");
     const checkpoint = control.prior.checkpoint;
-    const original = yield* workflows.get(checkpoint.runId);
+    const original = yield* privateEvidence(checkpoint.runId);
     yield* ensure(
       original.run.version === checkpoint.version &&
         original.run.status === "paused" &&
         original.steps.find((step) => step.name === "shared")?.result === checkpoint.receipt,
       "Persisted checkpoint or completed receipt changed after process restart",
     );
+    const publicView = yield* workflows.get(checkpoint.runId);
+    yield* ensure(
+      publicView.run.workflow === "protected" &&
+        publicView.run.result === null &&
+        publicView.run.detail === null &&
+        publicView.steps.length === 0 &&
+        publicView.references.length === 0 &&
+        publicView.questions.length === 0,
+      "Protected data was exposed through public get",
+    );
+    if (control.phase === "unmarked") {
+      const { pending: pendingId, completed: completedId } = control.prior;
+      const replay = yield* Effect.flip(
+        workflows.start(NAME, { scenario: "recover" }, { idempotencyKey: "recover" }),
+      );
+      const fresh = yield* Effect.flip(
+        workflows.start(NAME, { scenario: "recover" }, { idempotencyKey: "unmarked-fresh" }),
+      );
+      const resume = yield* Effect.flip(workflows.resume(checkpoint.runId));
+      const signal = yield* Effect.flip(
+        workflows.signal({ runId: checkpoint.runId, wait: "untrusted" }, "synthetic", {
+          id: "unmarked-signal",
+        }),
+      );
+      const channel = yield* Effect.flip(
+        workflows.signal({ workflow: NAME, channel: "untrusted" }, "synthetic", {
+          id: "unmarked-channel",
+        }),
+      );
+      const answer = yield* Effect.flip(
+        workflows.answer(checkpoint.runId, "untrusted", "synthetic"),
+      );
+      const child = yield* Effect.flip(
+        workflows.start(
+          "acceptance-child",
+          {},
+          {
+            idempotencyKey: "unmarked-child",
+            parent: { runId: pendingId, wait: "synthetic" },
+          },
+        ),
+      );
+      yield* workflows.sweep;
+      const pending = yield* workflows.get(pendingId);
+      const completed = yield* workflows.get(completedId);
+      const visible = yield* workflows.list({});
+      const watched = yield* workflows.watch.pipe(Stream.runHead);
+      const about = yield* workflows.about({ subject: SUBJECT });
+      const privateIds = new Set([checkpoint.runId, pendingId, completedId]);
+      yield* ensure(
+        pending.run.status === "waiting" &&
+          pending.steps.length === 0 &&
+          completed.run.status === "completed" &&
+          completed.run.result === null &&
+          completed.steps.length === 0 &&
+          visible.every((run) => !privateIds.has(run.runId)) &&
+          Option.exists(watched, (frame) =>
+            frame.runs.every((run) => !privateIds.has(run.runId)),
+          ) &&
+          about.runs.length === 0 &&
+          about.questions.length === 0 &&
+          ordinaryExecutions === 0 &&
+          launches.length === 0,
+        "The unmarked definition accessed protected history",
+      );
+      return yield* writeReceipt({
+        workerVersion: version,
+        replay: replay.message,
+        fresh: fresh.message,
+        resume: resume.message,
+        signal: signal.message,
+        channel: channel.message,
+        answer: answer.message,
+        child: child.message,
+        ordinaryExecutions,
+        launches,
+      });
+    }
     if (control.phase === "upgrade") {
       const incompatible = yield* Effect.flip(workflows.resume(checkpoint.runId));
       const current = yield* run("version-probe", "version-two");
       yield* ensure(
-        incompatible.message.includes("@1") &&
+        incompatible.message.includes("workflow version") &&
           launches.length === 0 &&
           current.run.status === "completed" &&
           current.run.version === 2 &&
@@ -523,21 +730,33 @@ const program = Effect.gen(function* () {
       );
       return yield* writeReceipt({
         workerVersion: version,
+        buildDigest,
         refused: incompatible.message,
         freshRun: current.run.runId,
         launches,
       });
     }
-    if (control.phase === "rebind") {
+    if (control.phase === "rebind" || control.phase === "changed-build") {
       const incompatible = yield* Effect.flip(workflows.resume(checkpoint.runId));
       yield* ensure(
         incompatible.message.includes("no compatible protected checkpoint") &&
           launches.length === 0,
-        "A rebound credential unexpectedly recovered the old workflow",
+        "A changed build or credential unexpectedly recovered the old workflow",
       );
+      const changed =
+        control.phase === "changed-build" ? yield* run("version-probe", "changed-v1") : undefined;
+      if (changed !== undefined)
+        yield* ensure(
+          changed.run.version === 1 &&
+            changed.run.status === "completed" &&
+            changed.run.result === 101,
+          "The changed same-version build did not execute its pinned definition",
+        );
       return yield* writeReceipt({
         workerVersion: version,
-        reboundPrincipalRefused: incompatible.message,
+        buildDigest,
+        checkpointRefused: incompatible.message,
+        freshProbe: changed?.run.result ?? null,
         launches,
       });
     }
@@ -550,7 +769,7 @@ const program = Effect.gen(function* () {
     yield* grant("b", true);
     yield* workflows.resume(checkpoint.runId);
     yield* workflows.waitFor(checkpoint.runId, (run) => run.endedAt !== null);
-    const recovered = yield* workflows.get(checkpoint.runId);
+    const recovered = yield* privateEvidence(checkpoint.runId);
     yield* ensure(
       recovered.run.version === 1 &&
         recovered.run.result === "recovered" &&
@@ -558,11 +777,30 @@ const program = Effect.gen(function* () {
         recovered.steps.find((step) => step.name === "shared")?.result === checkpoint.receipt,
       "Compatible recovery lost or duplicated a completed workflow effect",
     );
+    const pending = yield* privateEvidence(control.prior.pending);
+    const pendingDenied = yield* Effect.flip(workflows.resume(control.prior.pending));
+    yield* ensure(
+      pending.run.status === "waiting" &&
+        pending.steps.every((step) => step.result === null) &&
+        launches.join(",") === "b",
+      "An interrupted tool call was re-executed or imported",
+    );
+    yield* workflows.cancel(control.prior.pending, "abandon pending synthetic effect");
+    const abandoned = yield* workflows.get(control.prior.pending);
+    const abandonedReplay = yield* Effect.flip(workflows.resume(control.prior.pending));
+    yield* ensure(
+      abandoned.run.status === "cancelled" && launches.join(",") === "b",
+      "Abandoning the interrupted run caused workflow execution",
+    );
     yield* writeReceipt({
       workerVersion: version,
+      buildDigest,
       refusedWhileRevoked: denied.message,
       resumed: recovered.run.status,
       runId: checkpoint.runId,
+      pendingDenied: pendingDenied.message,
+      pendingAbandoned: abandoned.run.status,
+      abandonedReplay: abandonedReplay.message,
       launches,
       toolReceipts,
     });
