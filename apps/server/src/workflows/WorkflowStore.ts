@@ -199,6 +199,8 @@ const WAKE_REDONE_AFTER = Duration.seconds(30);
 // Long enough for a sender's retries, short enough that the table stays small.
 // Enough to read what a step said; the page that shows it is not a place for a whole report.
 const STEP_RESULT_KEPT = 8_000;
+export const keepsStepText = (text: string) => jsonText(text).length <= STEP_RESULT_KEPT;
+const decodeStepText = Schema.decodeUnknownOption(Schema.fromJsonString(Schema.String));
 const stepResultCut = (text: string) => `${graphemePrefix(text, STEP_RESULT_KEPT)}…`;
 /** The most runs waiting on a person the whole list holds, newest first. */
 export const WAITING_LISTED = 500;
@@ -387,6 +389,10 @@ export class WorkflowStore extends Context.Service<
     readonly signalSeen: (signalId: string) => Effect.Effect<boolean>;
     /** Counts one more arrival at `name` in this run and returns the count. */
     readonly mark: (runId: string, name: string) => Effect.Effect<number>;
+    readonly protectedCheckpoint: (
+      runId: string,
+      admission: string,
+    ) => Effect.Effect<ReadonlyMap<string, string> | undefined>;
     /** The runs this one directly invoked. */
     readonly children: (
       runId: string,
@@ -1409,6 +1415,29 @@ export const make = Effect.gen(function* () {
       `.pipe(Effect.orDie);
       return Number(rows[0]?.count ?? 1);
     }),
+    protectedCheckpoint: Effect.fn("WorkflowStore.protectedCheckpoint")(function* (
+      runId,
+      admission,
+    ) {
+      const sealed = yield* sql`
+        SELECT 1 FROM workflow_marks WHERE run_id = ${runId} AND name = ${admission}
+      `;
+      if (sealed.length !== 1) return undefined;
+      const steps = yield* sql<Pick<StepRow, "name" | "status" | "thread_id" | "result_json">>`
+        SELECT name, status, thread_id, result_json FROM workflow_steps
+        WHERE run_id = ${runId} AND kind = 'agent'
+      `;
+      const replies = new Map<string, string>();
+      for (const step of steps) {
+        if (step.status !== "completed" || step.thread_id !== `t3-isolated:${runId}/${step.name}`) {
+          return undefined;
+        }
+        const reply = decodeStepText(step.result_json);
+        if (reply._tag !== "Some") return undefined;
+        replies.set(step.name, reply.value);
+      }
+      return replies;
+    }, Effect.orDie),
     children: Effect.fn("WorkflowStore.children")(function* (runId, state, result) {
       const columns = result === "preview" ? previewColumns : summaryColumns;
       const rows = yield* sql<RunSummaryRow>`

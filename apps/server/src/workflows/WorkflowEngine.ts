@@ -304,6 +304,8 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
       ),
     );
   };
+  const protectedAdmission = (seal: string, version: string) =>
+    `engine/protected/${version}/${seal}`;
   const dispatched = new Set<string>();
   const handingOver = new Map<string, Deferred.Deferred<void>>();
   // A cancel's interrupt finds nothing the engine has not got yet, so a cancel waits for a
@@ -352,8 +354,13 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
       }
       const [definition, engine] = found;
       const isolated = access?.workflow === name ? access : undefined;
-      if (isolated !== undefined && options.parent !== undefined) {
-        return yield* new WorkflowInputError({ problem: "An isolated run must start on its own." });
+      if (options.parent !== undefined && access !== undefined) {
+        const parent = yield* store.run(options.parent.runId);
+        if (isolated !== undefined || parent?.workflow === access.workflow) {
+          return yield* new WorkflowInputError({
+            problem: "An isolated run must start on its own and cannot invoke a child.",
+          });
+        }
       }
       // A key is one run of the workflow: the engine's own id also counts the version, so a
       // start after a new version would otherwise begin the same work again.
@@ -422,10 +429,13 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
         runId,
         isolated === undefined
           ? execute
-          : Effect.andThen(
-              Effect.sync(() => isolated.admit(runId)),
-              execute,
-            ),
+          : Effect.gen(function* () {
+              if (isolated.seal !== undefined) {
+                yield* store.mark(runId, protectedAdmission(isolated.seal, engineTag(definition)));
+              }
+              isolated.admit(runId);
+              yield* execute;
+            }),
       );
       if (options.parent !== undefined) {
         // The key named a run that someone else started: it would never tell this parent.
@@ -847,7 +857,28 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
     }
     if (row.ended_at !== null) return;
     if (row.workflow === access?.workflow) {
-      return yield* new WorkflowInputError({ problem: "An isolated run cannot be resumed." });
+      if (access.seal === undefined || row.status !== "paused" || pause !== undefined) {
+        return yield* new WorkflowInputError({ problem: "An isolated run cannot be resumed." });
+      }
+      const saved = yield* store.protectedCheckpoint(
+        runId,
+        protectedAdmission(access.seal, row.engine_tag),
+      );
+      if (saved === undefined) {
+        return yield* new WorkflowInputError({
+          problem: "The isolated run has no compatible protected checkpoint.",
+        });
+      }
+      yield* access.checkResume.pipe(
+        Effect.mapError((error) => new WorkflowInputError({ problem: error.reason })),
+      );
+      const current = yield* store.run(runId);
+      if (current?.status !== "paused" || current.updated_at !== row.updated_at) {
+        return yield* new WorkflowInputError({
+          problem: "The isolated run changed during recovery authorization.",
+        });
+      }
+      access.admit(runId, saved);
     }
     holdResuming(runId);
     const resumed = yield* Effect.gen(function* () {

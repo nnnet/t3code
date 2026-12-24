@@ -23,10 +23,17 @@ const block = Schema.Struct({
   type: Schema.String,
   id: Schema.optional(Schema.String),
   name: Schema.optional(Schema.String),
-  input: Schema.optional(Schema.Struct({ file_path: Schema.optional(Schema.String) })),
+  input: Schema.optional(
+    Schema.Struct({
+      file_path: Schema.optional(Schema.String),
+      command: Schema.optional(Schema.String),
+    }),
+  ),
   tool_use_id: Schema.optional(Schema.String),
   is_error: Schema.optional(Schema.Boolean),
-  content: Schema.optional(Schema.String),
+  content: Schema.optional(
+    Schema.Union([Schema.String, Schema.Array(Schema.Struct({ text: Schema.String }))]),
+  ),
 });
 const event = Schema.Struct({
   type: Schema.optional(Schema.String),
@@ -34,7 +41,9 @@ const event = Schema.Struct({
   model: Schema.optional(Schema.String),
   claude_code_version: Schema.optional(Schema.String),
   tools: Schema.optional(Schema.Array(Schema.String)),
-  mcp_servers: Schema.optional(Schema.Array(Schema.Unknown)),
+  mcp_servers: Schema.optional(
+    Schema.Array(Schema.Struct({ name: Schema.String, status: Schema.String })),
+  ),
   message: Schema.optional(
     Schema.Struct({
       content: Schema.Array(block),
@@ -42,6 +51,8 @@ const event = Schema.Struct({
     }),
   ),
   preflight: Schema.optional(Schema.Boolean),
+  mounted: Schema.optional(Schema.Array(Schema.String)),
+  unmounted: Schema.optional(Schema.Array(Schema.String)),
   is_error: Schema.optional(Schema.Boolean),
   result: Schema.optional(Schema.String),
   error: Schema.optional(Schema.String),
@@ -62,6 +73,11 @@ const decode = Schema.decodeUnknownEffect(
 );
 
 const fail = (reason: string) => new AgentIsolationError({ reason });
+const knowledgeConfig = Schema.Struct({
+  role: Schema.String,
+  port: Schema.Number,
+  token: Schema.String,
+});
 const encode = Schema.encodeEffect(
   Schema.fromJsonString(
     Schema.Struct({
@@ -69,6 +85,7 @@ const encode = Schema.encodeEffect(
       outside: Schema.String,
       scopes: Schema.Array(Schema.String),
       prompt: Schema.String,
+      knowledge: Schema.optional(knowledgeConfig),
     }),
   ),
 );
@@ -90,10 +107,18 @@ export const make = Effect.fn("ClaudeIsolationFixture.make")(function* (
   const helper = yield* path.fromFileUrl(new URL("./claudeIsolationFixture.py", import.meta.url));
 
   const run = Effect.fn("ClaudeIsolationFixture.run")(
-    function* (scopes: ReadonlyArray<string>, prompt: string) {
-      const input = yield* encode({ root, outside, scopes, prompt }).pipe(
-        Effect.mapError(() => fail("Invalid fixture request.")),
-      );
+    function* (
+      scopes: ReadonlyArray<string>,
+      prompt: string,
+      knowledge?: typeof knowledgeConfig.Type,
+    ) {
+      const input = yield* encode({
+        root,
+        outside,
+        scopes,
+        prompt,
+        ...(knowledge === undefined ? {} : { knowledge }),
+      }).pipe(Effect.mapError(() => fail("Invalid fixture request.")));
       const command = ChildProcess.make("/usr/bin/python3", ["-I", "-S", "-B", helper], {
         cwd: root,
         env: environment,
@@ -113,7 +138,7 @@ export const make = Effect.fn("ClaudeIsolationFixture.make")(function* (
       const receipt = yield* decode(stdout.text).pipe(
         Effect.mapError(() => fail("Invalid CLI event receipt.")),
       );
-      const ready = receipt.events?.some((item) => item.preflight);
+      const preflight = receipt.events?.find((item) => item.preflight);
       const init = receipt.events?.find(
         (item) => item.type === "system" && item.subtype === "init",
       );
@@ -127,19 +152,29 @@ export const make = Effect.fn("ClaudeIsolationFixture.make")(function* (
       ];
       const statuses = receipt.statuses ?? [];
       const refused = receipt.refused ?? [];
+      const brokerProbes = "method,path,model,inference fields,tool,initial brief";
+      const toolNames = knowledge === undefined ? ["Read"] : ["mcp__fixture__lookup"];
+      const mcp = init?.mcp_servers;
+      const toolServerReady =
+        knowledge === undefined
+          ? mcp?.length === 0
+          : mcp?.length === 1 && mcp[0]?.name === "fixture" && mcp[0].status === "connected";
       if (
         receipt.exit !== 0 ||
-        !ready ||
+        preflight?.mounted?.join(",") !== scopes.toSorted().join(",") ||
         !receipt.briefDelivered ||
         statuses.length === 0 ||
         statuses.some((status) => status !== 200) ||
-        refused.join(",") !== "method,path,model,inference fields,tool,initial brief" ||
-        init?.model !== model ||
+        refused.join(",") !==
+          (knowledge === undefined ? brokerProbes : `${brokerProbes},knowledge envelope`) ||
+        init === undefined ||
+        init.model !== model ||
         reportedModels.length !== 1 ||
         reportedModels[0] !== model ||
-        init?.mcp_servers?.length !== 0 ||
-        !init.tools?.includes("Read") ||
-        init.tools.some((name) => name !== "Read" && name !== "EndConversation") ||
+        !toolServerReady ||
+        !init.tools ||
+        !toolNames.every((name) => init.tools?.includes(name)) ||
+        init.tools.some((name) => !toolNames.includes(name) && name !== "EndConversation") ||
         result?.subtype !== "success" ||
         result.is_error !== false ||
         !result.result ||
@@ -147,32 +182,42 @@ export const make = Effect.fn("ClaudeIsolationFixture.make")(function* (
       ) {
         const problem = receipt.error ?? receipt.events?.find((item) => item.error)?.error;
         return yield* fail(
-          `Isolated Claude did not complete (exit ${receipt.exit}, router ${statuses.join(",")}, ` +
+          `Isolated Claude did not complete (exit ${receipt.exit}, outcome ${result?.subtype}, ` +
+            `router ${statuses.join(",")}, ` +
             `broker refused ${refused.join(",")}). ${problem ?? receipt.diagnostic?.trim() ?? ""}`,
         );
       }
-      const requests = new Map<string, string>();
+      const requests = new Map<
+        string,
+        { readonly tool: "Read" | "Knowledge"; readonly target: string }
+      >();
       const reads = [];
+      const commands = [];
       for (const item of receipt.events ?? []) {
         for (const part of item.message?.content ?? []) {
           if (item.type === "assistant" && part.type === "tool_use") {
-            if (
-              part.name !== "Read" ||
-              part.id === undefined ||
-              part.input?.file_path === undefined
-            ) {
-              return yield* fail(
-                "Claude requested a tool outside the permitted fixture Read surface.",
-              );
+            if (part.id && part.name === "Read" && part.input?.file_path) {
+              requests.set(part.id, { tool: "Read", target: part.input.file_path });
+            } else if (knowledge && part.id && part.name === "mcp__fixture__lookup") {
+              requests.set(part.id, { tool: "Knowledge", target: part.name });
+            } else {
+              return yield* fail("Claude requested a tool outside the permitted fixture surface.");
             }
-            requests.set(part.id, part.input.file_path);
           }
           if (item.type === "user" && part.type === "tool_result" && part.tool_use_id) {
-            const file = requests.get(part.tool_use_id);
-            if (file === undefined || part.content === undefined) {
-              return yield* fail("A CLI tool result had no matching Read request.");
+            const request = requests.get(part.tool_use_id);
+            if (request === undefined || part.content === undefined) {
+              return yield* fail("A CLI tool result had no matching fixture request.");
             }
-            reads.push({ file, denied: part.is_error === true, content: part.content });
+            const content =
+              typeof part.content === "string"
+                ? part.content
+                : part.content.map((block) => block.text).join("\n");
+            if (request.tool === "Read") {
+              reads.push({ file: request.target, denied: part.is_error === true, content });
+            } else {
+              commands.push({ command: request.target, denied: part.is_error === true, content });
+            }
           }
         }
       }
@@ -184,6 +229,9 @@ export const make = Effect.fn("ClaudeIsolationFixture.make")(function* (
         refused,
         ms: receipt.ms,
         reads,
+        commands,
+        mounted: preflight.mounted ?? [],
+        unmounted: preflight.unmounted ?? [],
         reply: result.result,
       };
     },

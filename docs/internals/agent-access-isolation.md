@@ -18,11 +18,13 @@ linked environments, model and runtime overrides, and structured-output correcti
 The engine checks handoffs before launching the recipient. Each recipient must have every scope
 granted to the producer, even when two producers return identical text. The policy has no
 per-artifact provenance. It appends a producer's actual reply only after checking the configured
-edge, the producer's whole scope set and the current run's in-memory result. This rule also
+edge, the producer's whole scope set and the current run's authorized result. This rule also
 preserves scope across chains of handoffs. A denied branch can use the existing `agent.try` outcome
 while independent steps continue. An exact native activity replay within the live engine receives
-its existing turn and cannot launch another process. A protected run needs a fresh key, and the
-engine refuses resume or automatic redispatch of a previous run.
+its existing turn and cannot launch another process. A protected run needs a fresh key. Recovery
+requires an explicit durable policy, the original workflow version and principal binding, a
+checkpoint of completed agent receipts, and current authorization before resume. The engine
+refuses recovery of unfinished agent effects and automatic redispatch of protected runs.
 
 [The fixture launcher](../../apps/server/src/process/agentIsolation.ts) uses Bubblewrap with
 mandatory user, mount, PID, IPC, network and UTS isolation. It runs with dropped capabilities, an
@@ -82,6 +84,32 @@ its own tool results. The scenario fails when a required tool receipt is missing
 sanitized timings and evidence under `.pcc/runtime/claude-isolation/`. A replacement engine
 refuses an old key and refuses to resume a parked protected run even after its role binding changes.
 The fixture does not establish recovery or isolation for the normal Claude provider adapter.
+
+## Full acceptance fixture
+
+`make check-acceptance` runs the 91 baseline tests and then the seven-control native scenario.
+The pinned OpenViking Python tree runs in a separate sandbox with its own local storage, Unix
+socket, synthetic accounts and account-scoped strict metadata configuration. Its native
+extensions come from the supplied venv. The fixture supplies deterministic vectors for seed
+index rows and exercises the actual strict filesystem grep, listing, ACL and read APIs. Model
+inference uses real Claude Code and the configured local model.
+
+The test gives Claude one fixture MCP lookup on a private broker. The broker binds role, account,
+user, permitted operation and credential on the host. A tool envelope cannot set them. The
+scenario uses actual tool receipts for handoffs and rechecks the affected producer and recipient
+before dispatch, delivery and resume. Native protected child invocation fails closed, while an
+ordinary child completes through the real invocation mechanism.
+
+An owned T3 worker is killed after a completed agent receipt and a persisted pause. The next
+worker runs workflow definition v2 while keeping the v1 run parked. A v1 worker with a rebound
+credential refuses the old checkpoint. Restoring v1 and its original binding still requires a
+live authorization check before the run can complete without repeating the finished agent.
+These are fixture workflow-version changes over one SQLite database. Production binary upgrades,
+the normal Claude adapter and recovery of an interrupted model call are outside the proof.
+
+The case directory under `.pcc/runtime/full-acceptance/` keeps `matrix.json`, `matrix.csv`,
+per-process receipts, control outcomes, timings and logs. `latest-run` identifies the newest
+case directory. Any missing or failed control makes the acceptance target fail.
 
 ## OpenViking ACL evidence
 

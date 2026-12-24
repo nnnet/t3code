@@ -7,6 +7,7 @@ import type * as Scope from "effect/Scope";
 import type { AgentIsolation } from "../process/agentIsolation.ts";
 import { type AgentResult, WorkflowAgentError, WorkflowAgents } from "./WorkflowAgents.ts";
 import type { WorkflowDefinition } from "./workflow.ts";
+import { jsonText, keepsStepText } from "./WorkflowStore.ts";
 
 export const protectedWorkflow = Symbol("WorkflowAccessPolicy.protected");
 
@@ -30,6 +31,15 @@ interface WorkflowAccessConfig {
   readonly project: string;
   readonly roles: ReadonlyMap<string, ExecutionRole>;
   readonly steps: ReadonlyMap<string, StepBinding>;
+  readonly durable?: {
+    readonly revision: string;
+    readonly principals: ReadonlyMap<string, string>;
+    readonly authorize: (
+      role: string,
+      scopes: ReadonlyArray<string>,
+      phase: "dispatch" | "handoff" | "result" | "resume",
+    ) => Effect.Effect<boolean>;
+  };
 }
 
 interface ActiveRun {
@@ -60,7 +70,22 @@ export function make(config: WorkflowAccessConfig, isolation: AgentIsolation) {
       { role: step.role, brief: step.brief, from: [...(step.from ?? [])] },
     ]),
   );
-  return { workflow, bind: () => bind(workflow, project, roles, steps, isolation) };
+  const durable = config.durable && {
+    ...config.durable,
+    principals: new Map(config.durable.principals),
+  };
+  const seal =
+    durable === undefined
+      ? undefined
+      : jsonText([
+          workflow,
+          project,
+          durable.revision,
+          [...roles],
+          [...steps],
+          [...durable.principals],
+        ]);
+  return { workflow, bind: () => bind(workflow, project, roles, steps, isolation, durable, seal) };
 }
 
 function bind(
@@ -69,8 +94,44 @@ function bind(
   roles: ReadonlyMap<string, ExecutionRole>,
   steps: ReadonlyMap<string, Required<StepBinding>>,
   isolation: AgentIsolation,
+  durable: WorkflowAccessConfig["durable"],
+  seal: string | undefined,
 ) {
   const active = new Map<string, ActiveRun>();
+  const check = (role: string, phase: "dispatch" | "handoff" | "result" | "resume") => {
+    const execution = roles.get(role);
+    if (execution === undefined) return Effect.fail(denied("Missing configured execution role."));
+    if (durable !== undefined && !durable.principals.has(role)) {
+      return Effect.fail(denied("Missing configured execution principal."));
+    }
+    return durable === undefined
+      ? Effect.void
+      : durable
+          .authorize(role, execution.scopes, phase)
+          .pipe(
+            Effect.flatMap((permitted) =>
+              permitted
+                ? Effect.void
+                : Effect.fail(denied(`Current access refused isolated ${phase}.`)),
+            ),
+          );
+  };
+  const checkHandoff = Effect.fn("WorkflowAccessPolicy.checkHandoff")(function* (
+    binding: Required<StepBinding>,
+  ) {
+    if (durable === undefined) return;
+    const remaining = [...binding.from];
+    const seen = new Set<string>();
+    while (remaining.length > 0) {
+      const step = remaining.pop();
+      if (step === undefined || seen.has(step)) continue;
+      seen.add(step);
+      const source = steps.get(step);
+      if (source === undefined) return yield* denied("Missing configured handoff source.");
+      yield* check(source.role, "handoff");
+      remaining.push(...source.from);
+    }
+  });
 
   const isolate = Effect.fn("WorkflowAccessPolicy.start")(function* (
     input: Parameters<WorkflowAgents["Service"]["start"]>[0],
@@ -102,12 +163,12 @@ function bind(
 
     const id = `${ISOLATED_TURN}${runId}/${step}`;
     const turn = { threadId: id, turnId: id };
+    yield* check(binding.role, "dispatch");
     const existing = run.turns.get(step);
     if (existing === null) return yield* denied("Isolated handoff was denied.");
-    if (existing !== undefined) return turn;
+    if (existing !== undefined || run.replies.has(step)) return turn;
 
     // The policy owns every byte of the prompt except the replies from authorized producers.
-    run.turns.set(step, null);
     const sections = [binding.brief];
     for (const source of binding.from) {
       const sourceBinding = steps.get(source);
@@ -115,19 +176,33 @@ function bind(
       const reply = run.replies.get(source);
       if (
         producer === undefined ||
+        sourceBinding === undefined ||
         reply === undefined ||
         !producer.scopes.every((scope) => role.scopes.includes(scope))
       ) {
+        run.turns.set(step, null);
         return yield* denied("Isolated handoff denied by source scope or missing result.");
       }
       sections.push(reply);
     }
+    yield* checkHandoff(binding);
+    if (active.get(runId) !== run) return yield* denied("Isolated run is no longer active.");
+    if (run.turns.has(step)) return turn;
     // A sibling wake can interrupt and replay an activity. The exact dispatch keeps its live
     // receipt and the subprocess stays in the engine scope.
     const pending: IsolatedTurn = { reply: Deferred.makeUnsafe() };
     run.turns.set(step, pending);
     pending.fiber = yield* isolation.run(role.scopes, role.args, sections.join("\n\n")).pipe(
       Effect.mapError(() => denied("Isolated agent process failed.")),
+      Effect.tap((reply) =>
+        Effect.gen(function* () {
+          if (durable !== undefined && !keepsStepText(reply)) {
+            return yield* denied("Isolated reply exceeds the durable checkpoint limit.");
+          }
+          yield* check(binding.role, "result");
+          yield* checkHandoff(binding);
+        }),
+      ),
       Effect.tap((reply) => Effect.sync(() => run.replies.set(step, reply))),
       Effect.onExit((exit) =>
         Exit.hasInterrupts(exit)
@@ -162,12 +237,24 @@ function bind(
       }),
       result: Effect.fn("WorkflowAccessPolicy.result")((turn, options) => {
         if (!turn.threadId.startsWith(ISOLATED_TURN)) return agents.result(turn, options);
+        const [runId = "", ...parts] = turn.threadId.slice(ISOLATED_TURN.length).split("/");
+        const step = parts.join("/");
+        const binding = steps.get(step);
         const pending = turnFor(turn.threadId);
-        return turn.environment === undefined && turn.turnId === turn.threadId && pending
-          ? Deferred.await(pending.reply).pipe(
-              Effect.map((reply): AgentResult => ({ ending: "completed", detail: "", reply })),
-            )
-          : Effect.fail(denied("Isolated turn has no result in the current run."));
+        const saved = active.get(runId)?.replies.get(step);
+        const reply = pending
+          ? Deferred.await(pending.reply)
+          : saved === undefined
+            ? undefined
+            : Effect.succeed(saved);
+        if (turn.environment !== undefined || turn.turnId !== turn.threadId || !binding || !reply) {
+          return Effect.fail(denied("Isolated turn has no result in the current run."));
+        }
+        return reply.pipe(
+          Effect.tap(() => check(binding.role, "result")),
+          Effect.tap(() => checkHandoff(binding)),
+          Effect.map((reply): AgentResult => ({ ending: "completed", detail: "", reply })),
+        );
       }),
       interrupt: Effect.fn("WorkflowAccessPolicy.interrupt")((turn, options) => {
         if (!turn.threadId.startsWith(ISOLATED_TURN)) return agents.interrupt(turn, options);
@@ -186,9 +273,13 @@ function bind(
 
   return {
     workflow,
-    admit(runId: string) {
-      if (!active.has(runId)) active.set(runId, { turns: new Map(), replies: new Map() });
+    seal,
+    admit(runId: string, saved?: ReadonlyMap<string, string>) {
+      if (!active.has(runId)) active.set(runId, { turns: new Map(), replies: new Map(saved) });
     },
+    checkResume: Effect.suspend(() =>
+      Effect.forEach(roles.keys(), (role) => check(role, "resume"), { discard: true }),
+    ),
     forget: Effect.fn("WorkflowAccessPolicy.forget")(function* (runId: string) {
       const run = active.get(runId);
       active.delete(runId);
