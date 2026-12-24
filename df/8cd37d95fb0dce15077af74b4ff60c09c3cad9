@@ -1,0 +1,31 @@
+docs/internals/agent-access-isolation.md
+  s_90b5adfa628c62::t_e90a9f9751f23d 23-25
+  s_90b5adfa628c62::t_3784fd2cd669a1 26-28
+apps/server/src/workflows/WorkflowAccessPolicy.ts
+  s_90b5adfa628c62::t_f91746428376f4 128,130,142-143,180-184,204-205,207-209,214-217,221,228-232,272,290-293
+  s_90b5adfa628c62::t_1255651b05eedd 218-220
+apps/server/src/workflows/WorkflowAccessPolicy.test.ts
+  s_90b5adfa628c62::t_3580de6a552791 5,8,109,166,176,204,210,252,288
+  s_90b5adfa628c62::t_89619e9d2068c7 119,124-126,129,287
+  s_90b5adfa628c62::t_6f0ddc41766827 170
+  s_90b5adfa628c62::t_27447233520808 110-118,120-123,130-165,167-169,171-172,175,177-203,205-209,211-251,253-286
+  s_90b5adfa628c62::t_bf9c6015ac2b76 173
+  s_90b5adfa628c62::t_3451246c9c6fcc 127-128,174
+  s_90b5adfa628c62::t_b43723ab206e06 289
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "df8cd37d95fb0dce15077af74b4ff60c09c3cad9",
+  "prompts": {},
+  "sessions": {
+    "s_90b5adfa628c62": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a2a5a2-ce82-7963-9447-5c21ac7124b6",
+        "model": "gpt-6.2-sol"
+      },
+      "human_author": "nnnet <21066097+nnnet@users.noreply.github.com>"
+    }
+  }
+}
