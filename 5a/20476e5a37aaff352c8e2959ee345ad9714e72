@@ -1,0 +1,18 @@
+.pcc-spec/domain.md
+  h_e36c3d654edcfe 1-3
+.pcc-spec/recovery.feature
+  h_e36c3d654edcfe 1-6
+Makefile
+  h_e36c3d654edcfe 1-3
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "5a20476e5a37aaff352c8e2959ee345ad9714e72",
+  "prompts": {},
+  "humans": {
+    "h_e36c3d654edcfe": {
+      "author": "nnnet <21066097+nnnet@users.noreply.github.com>"
+    }
+  }
+}
