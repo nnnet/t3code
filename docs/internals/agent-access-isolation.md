@@ -55,6 +55,34 @@ per-role controls for human viewers of that store. Workflow code is trusted, inc
 control flow and any publication outside protected agent dispatch. The pilot adds no UI or public
 configuration and provides no production readiness evidence.
 
+## Real Claude Code fixture
+
+`make check-claude` runs the deterministic suite first, then starts the marked workflow with the
+real CLI selected in the operator's `.pcc/claude-test.env`. The test injects a one-shot launcher
+into the same `WorkflowAccessPolicy` used by the synthetic pilot. The launcher script runs
+unchanged with fixture-generated settings, a new writable home, the selected model, session
+persistence disabled, and only the Read tool for named synthetic files. The operator's settings
+file stays on the host. See the [Claude Code CLI reference](https://code.claude.com/docs/en/cli-reference).
+
+Claude Code resolves paths through `/proc/self/fd`. Its fixture therefore mounts read-only procfs
+for the private PID namespace and masks selected host-wide proc entries. The deterministic probe
+checks the mounted scope roots, fresh home and environment, hidden synthetic host file, and
+absence of direct access to the host router. The existing synthetic `AgentIsolation` launcher
+still runs without procfs.
+
+The sandbox has its own network namespace. A private loopback port reaches one mounted Unix
+socket. The host broker accepts only the configured model and Messages POSTs to the configured
+loopback router, strips inbound credentials and metadata, and supplies only the router auth
+from the trusted settings. The test probes rejected methods, paths, models, MCP options and tools
+before invoking Claude. The sandbox receives a placeholder token and no router credential.
+
+The proof uses the CLI's paired Read requests and tool-result events, including its actual error
+events, and separately checks the native workflow's launch decisions. Model prose can misstate
+its own tool results. The scenario fails when a required tool receipt is missing. It records
+sanitized timings and evidence under `.pcc/runtime/claude-isolation/`. A replacement engine
+refuses an old key and refuses to resume a parked protected run even after its role binding changes.
+The fixture does not establish recovery or isolation for the normal Claude provider adapter.
+
 ## OpenViking ACL evidence
 
 The existing synthetic ORCH provider matrix, run `20261223T234138.738159Z` at pinned
