@@ -1,0 +1,18 @@
+.pcc-spec/domain.md
+  h_e36c3d654edcfe 1-2
+.pcc-spec/claude.feature
+  h_e36c3d654edcfe 1-6
+Makefile
+  h_e36c3d654edcfe 1-5
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "f94a9bbe0d74acf785c6c75e88c8e37792d635cb",
+  "prompts": {},
+  "humans": {
+    "h_e36c3d654edcfe": {
+      "author": "nnnet <21066097+nnnet@users.noreply.github.com>"
+    }
+  }
+}
