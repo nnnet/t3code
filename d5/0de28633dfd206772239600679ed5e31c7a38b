@@ -1,0 +1,39 @@
+apps/server/src/process/claudeIsolationFixture.ts
+  s_90b5adfa628c62::t_13a426eb7fed0c 38-43,67-72,121-127,138-139
+  s_90b5adfa628c62::t_6699e08b9199a2 184
+  s_90b5adfa628c62::t_50e43bf2cc3e9f 76-79,92-93,97-100,103-108,110-120,128-137,140-168,170-175,179-180,182-183,185-191
+  s_90b5adfa628c62::t_dba2d3e52fdb79 65-66,73-74,94-96,101-102,181
+  s_90b5adfa628c62::t_9c117626b63338 1-37,44-64,75,80-91,109,169,176-178,192-193
+apps/server/src/process/claudeIsolationFixture.py
+  s_90b5adfa628c62::t_93e2673d99cdc5 74-78,80-81,83-88,148-149,173-174,229,233,309-313
+  s_90b5adfa628c62::t_8baba43453be19 1-47,49-50,53-73,91-147,150-164,171-172,175-182,186-204,206-228,234-274,277-278,280-284,286-307,315-326,331,333-344
+  s_90b5adfa628c62::t_c98f3a4f298c36 168-170,183-185,308,314
+  s_90b5adfa628c62::t_61130127a05bcc 48,51-52,79,82,89-90,165-167,230-232,285,327-330,332
+  s_90b5adfa628c62::t_6699e08b9199a2 205,275-276,279
+apps/server/src/workflows/WorkflowClaudeIsolation.test.ts
+  s_90b5adfa628c62::t_13a426eb7fed0c 274-278
+  s_90b5adfa628c62::t_6699e08b9199a2 12,100,127,138-165
+  s_90b5adfa628c62::t_b19d3ba82eedc6 137,166-178
+  s_90b5adfa628c62::t_f514e2eedbf306 27,75,97,124,133,257,269-273,279-280
+  s_90b5adfa628c62::t_50e43bf2cc3e9f 42-46,83-87,114-123,125-126,128-131,194-253,266-268
+  s_90b5adfa628c62::t_5dd491499bb92f 74
+  s_90b5adfa628c62::t_36a2dbea520f8f 1-11,13-26,28-41,47-73,76-82,88-96,98-99,101-113,132,134-136,179-193,254-256,258-265,281-285
+docs/internals/agent-access-isolation.md
+  s_90b5adfa628c62::t_5dd491499bb92f 58-85
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "d50de28633dfd206772239600679ed5e31c7a38b",
+  "prompts": {},
+  "sessions": {
+    "s_90b5adfa628c62": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a2a5a2-ce82-7963-9447-5c21ac7124b6",
+        "model": "gpt-6.2-sol"
+      },
+      "human_author": "nnnet <21066097+nnnet@users.noreply.github.com>"
+    }
+  }
+}
