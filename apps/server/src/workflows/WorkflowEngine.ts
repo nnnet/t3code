@@ -61,6 +61,7 @@ import {
 import { issueReference, noteFor, stepReferences, subjectSet } from "./runReferences.ts";
 import { forStep, KeyValues, layerKeyValues, EngineLink, layerEngineLink } from "./stepServices.ts";
 import { WorkflowAgents } from "./WorkflowAgents.ts";
+import * as WorkflowAccessPolicy from "./WorkflowAccessPolicy.ts";
 import { answerProblem, settleTurn, TurnEnd, TurnWatch } from "./workflowAgent.ts";
 import {
   answersPullRequestQuery,
@@ -131,6 +132,7 @@ const localNow = DateTime.withCurrentZoneLocal(DateTime.nowInCurrentZone);
 
 const make = Effect.fn("WorkflowEngine.make")(function* (
   registered: ReadonlyArray<readonly [WorkflowDefinition, EngineWorkflow]>,
+  access: WorkflowAccessPolicy.BoundWorkflowAccessPolicy | undefined,
 ) {
   const store = yield* WorkflowStore.WorkflowStore;
   const keyValues = yield* KeyValues;
@@ -292,7 +294,9 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
   // the engine has is a no-op.
   const dispatch = (row: WorkflowStore.RunRow) => {
     const engine = byTag.get(row.engine_tag);
-    if (engine === undefined || row.input_json === null) return Effect.void;
+    if (engine === undefined || row.input_json === null || row.workflow === access?.workflow) {
+      return Effect.void;
+    }
     return withEngine(
       engine.execute(
         { idempotencyKey: row.idempotency_key, input: WorkflowStore.jsonValue(row.input_json) },
@@ -347,6 +351,10 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
         });
       }
       const [definition, engine] = found;
+      const isolated = access?.workflow === name ? access : undefined;
+      if (isolated !== undefined && options.parent !== undefined) {
+        return yield* new WorkflowInputError({ problem: "An isolated run must start on its own." });
+      }
       // A key is one run of the workflow: the engine's own id also counts the version, so a
       // start after a new version would otherwise begin the same work again.
       const other = Effect.fnUntraced(function* (earlier: WorkflowStore.RunRow) {
@@ -363,6 +371,9 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
         return { runId: earlier.run_id };
       });
       const earlier = yield* store.runByKey(name, options.idempotencyKey);
+      if (isolated !== undefined && earlier !== undefined) {
+        return yield* new WorkflowInputError({ problem: "An isolated run requires a fresh key." });
+      }
       // An ended run's journal may be pruned, so executing it again would start the work over.
       if (
         earlier !== undefined &&
@@ -406,7 +417,16 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
       if (earlier === undefined && options.subject !== undefined) {
         yield* subjectSet(store, runId, options.subject);
       }
-      yield* handOver(runId, withEngine(engine.execute(payload, { discard: true })));
+      const execute = withEngine(engine.execute(payload, { discard: true }));
+      yield* handOver(
+        runId,
+        isolated === undefined
+          ? execute
+          : Effect.andThen(
+              Effect.sync(() => isolated.admit(runId)),
+              execute,
+            ),
+      );
       if (options.parent !== undefined) {
         // The key named a run that someone else started: it would never tell this parent.
         const row = yield* store.run(runId);
@@ -826,6 +846,9 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
       return yield* new WorkflowNotRegisteredError({ workflow: row.engine_tag });
     }
     if (row.ended_at !== null) return;
+    if (row.workflow === access?.workflow) {
+      return yield* new WorkflowInputError({ problem: "An isolated run cannot be resumed." });
+    }
     holdResuming(runId);
     const resumed = yield* Effect.gen(function* () {
       // Marked first: once the engine is resumed, the step may fail again and pause the run, and
@@ -881,6 +904,7 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
     // No result may be a start cut off before the engine got it: once a process is enough,
     // but a dispatch that failed is tried again by the next sweep.
     if (Option.isNone(result) && !dispatched.has(row.run_id)) {
+      if (row.workflow === access?.workflow) return;
       if (yield* handOver(row.run_id, dispatch(row))) dispatched.add(row.run_id);
       return;
     }
@@ -1420,8 +1444,9 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
   /** Tell the run that invoked this one, if one did, how it ended. */
   const ended = Effect.fn("WorkflowEngine.ended")(function* (runId: string) {
     const row = yield* store.run(runId);
-    if (row === undefined || row.parent_run_id === null || row.parent_wait === null) return;
-    if (row.ended_at === null) return;
+    if (row === undefined || row.ended_at === null) return;
+    if (row.workflow === access?.workflow) yield* access.forget(runId);
+    if (row.parent_run_id === null || row.parent_wait === null) return;
     yield* signal(
       { runId: row.parent_run_id, wait: row.parent_wait },
       {
@@ -1726,13 +1751,10 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
   });
 });
 
-/**
- * The workflow service with these definitions registered, on the SQLite database provided to it.
- * Only one process may run this layer against a database.
- */
-export const layer = (
+const engineLayer = (
   definitions: ReadonlyArray<WorkflowDefinition>,
-  store: typeof WorkflowStore.layer = WorkflowStore.layer,
+  store: typeof WorkflowStore.layer,
+  access?: WorkflowAccessPolicy.BoundWorkflowAccessPolicy,
 ) => {
   const registered = definitions.map(
     (definition) => [definition, engineWorkflow(definition)] as const,
@@ -1741,7 +1763,7 @@ export const layer = (
     Layer.empty,
     ...registered.map(([definition, engine]) => layerDefinition(definition, engine)),
   );
-  return Layer.effect(Workflows, make(registered)).pipe(
+  const workflows = Layer.effect(Workflows, make(registered, access)).pipe(
     Layer.provide(layerDefinitions),
     Layer.provide(store),
     Layer.provide(Layer.merge(layerKeyValues, layerEngineLink)),
@@ -1759,4 +1781,45 @@ export const layer = (
     // Engine fibers fork from this build, so polls, activities and their store calls are all marked.
     Layer.provide(Layer.succeed(References.TracerSpanAnnotations, routineSpan)),
   );
+  return access === undefined
+    ? workflows
+    : workflows.pipe(
+        Layer.provide(
+          Layer.effect(
+            WorkflowAgents,
+            Effect.gen(function* () {
+              return access.wrap(yield* WorkflowAgents, yield* Effect.scope);
+            }),
+          ),
+        ),
+      );
+};
+
+/**
+ * The workflow service with these definitions registered, on the SQLite database provided to it.
+ * Only one process may run this layer against a database.
+ */
+export const layer = (
+  definitions: ReadonlyArray<WorkflowDefinition>,
+  store: typeof WorkflowStore.layer = WorkflowStore.layer,
+  access?: WorkflowAccessPolicy.WorkflowAccessPolicy,
+) => {
+  const protectedDefinitions = definitions.filter((definition) =>
+    Object.hasOwn(definition, WorkflowAccessPolicy.protectedWorkflow),
+  );
+  if (access === undefined && protectedDefinitions.length === 0) {
+    return engineLayer(definitions, store);
+  }
+  if (
+    access === undefined ||
+    protectedDefinitions.length !== 1 ||
+    protectedDefinitions[0]?.name !== access.workflow ||
+    definitions.filter((definition) => definition.name === access.workflow).length !== 1
+  ) {
+    return Layer.effect(
+      Workflows,
+      Effect.die(new Error("An isolated workflow needs one matching access policy.")),
+    );
+  }
+  return Layer.unwrap(Effect.sync(() => engineLayer(definitions, store, access.bind())));
 };
