@@ -125,8 +125,9 @@ function bind(
   };
   const checkHandoff = Effect.fn("WorkflowAccessPolicy.checkHandoff")(function* (
     binding: Required<StepBinding>,
+    recipientPhase: "dispatch" | "result",
   ) {
-    if (durable === undefined) return;
+    if (durable === undefined || binding.from.length === 0) return;
     const remaining = [...binding.from];
     const seen = new Set<string>();
     while (remaining.length > 0) {
@@ -138,6 +139,8 @@ function bind(
       yield* check(source.role, "handoff");
       remaining.push(...source.from);
     }
+    // The recipient may have been revoked while the producer checks were in flight.
+    yield* check(binding.role, recipientPhase);
   });
 
   const isolate = Effect.fn("WorkflowAccessPolicy.start")(function* (
@@ -174,8 +177,11 @@ function bind(
     const existing = run.turns.get(step);
     if (existing === null) return yield* denied("Isolated handoff was denied.");
     if (existing !== undefined || run.replies.has(step)) {
-      yield* checkHandoff(binding);
-      return active.get(runId) === run ? turn : yield* denied("Isolated run is no longer active.");
+      yield* checkHandoff(binding, "dispatch");
+      if (active.get(runId) !== run || run.turns.get(step) !== existing) {
+        return yield* denied("Isolated run is no longer active.");
+      }
+      return turn;
     }
 
     // The policy owns every byte of the prompt except the replies from authorized producers.
@@ -195,25 +201,37 @@ function bind(
       }
       sections.push(reply);
     }
-    yield* checkHandoff(binding);
+    const prompt = sections.join("\n\n");
+    yield* checkHandoff(binding, "dispatch");
     if (active.get(runId) !== run) return yield* denied("Isolated run is no longer active.");
-    if (run.turns.has(step)) return turn;
+    const concurrent = run.turns.get(step);
+    if (concurrent === null) return yield* denied("Isolated handoff was denied.");
+    if (concurrent !== undefined) return turn;
     // A sibling wake can interrupt and replay an activity. The exact dispatch keeps its live
     // receipt and the subprocess stays in the engine scope.
     const pending: IsolatedTurn = { reply: Deferred.makeUnsafe() };
     run.turns.set(step, pending);
-    pending.fiber = yield* isolation.run(role.scopes, role.args, sections.join("\n\n")).pipe(
-      Effect.mapError(() => denied("Isolated agent process failed.")),
+    pending.fiber = yield* Effect.suspend(() => {
+      if (active.get(runId) !== run || run.turns.get(step) !== pending) {
+        return Effect.fail(denied("Isolated run is no longer active."));
+      }
+      return isolation
+        .run(role.scopes, role.args, prompt)
+        .pipe(Effect.mapError(() => denied("Isolated agent process failed.")));
+    }).pipe(
       Effect.tap((reply) =>
         Effect.gen(function* () {
           if (durable !== undefined && !keepsStepText(reply)) {
             return yield* denied("Isolated reply exceeds the durable checkpoint limit.");
           }
           yield* check(binding.role, "result");
-          yield* checkHandoff(binding);
+          yield* checkHandoff(binding, "result");
+          if (active.get(runId) !== run || run.turns.get(step) !== pending) {
+            return yield* denied("Isolated run is no longer active.");
+          }
+          run.replies.set(step, reply);
         }),
       ),
-      Effect.tap((reply) => Effect.sync(() => run.replies.set(step, reply))),
       Effect.onExit((exit) =>
         Exit.hasInterrupts(exit)
           ? Deferred.fail(pending.reply, denied("Isolated agent process was stopped."))
@@ -251,7 +269,7 @@ function bind(
         const step = parts.join("/");
         const binding = steps.get(step);
         const run = active.get(runId);
-        const pending = turnFor(turn.threadId);
+        const pending = run?.turns.get(step);
         const saved = run?.replies.get(step);
         const reply = pending
           ? Deferred.await(pending.reply)
@@ -269,13 +287,12 @@ function bind(
         }
         return reply.pipe(
           Effect.tap(() => check(binding.role, "result")),
-          Effect.tap(() => checkHandoff(binding)),
-          Effect.tap(() =>
-            active.get(runId) === run
-              ? Effect.void
+          Effect.tap(() => checkHandoff(binding, "result")),
+          Effect.flatMap((reply) =>
+            active.get(runId) === run && run.turns.get(step) === pending
+              ? Effect.succeed<AgentResult>({ ending: "completed", detail: "", reply })
               : Effect.fail(denied("Isolated run is no longer active.")),
           ),
-          Effect.map((reply): AgentResult => ({ ending: "completed", detail: "", reply })),
         );
       }),
       interrupt: Effect.fn("WorkflowAccessPolicy.interrupt")((turn, options) => {

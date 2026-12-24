@@ -2,8 +2,10 @@ import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { describe, expect, it } from "@effect/vitest";
 import * as HostProcess from "@t3tools/shared/HostProcess";
+import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
+import * as Fiber from "effect/Fiber";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Schema from "effect/Schema";
@@ -103,6 +105,187 @@ const ordinary = workflow("ordinary", { version: 1, payload: Schema.Struct({}) }
     Effect.map(({ value }) => value),
   ),
 );
+
+describe("recipient revocation during a producer authorization", () => {
+  const cases = (
+    [
+      ["dispatch", 1],
+      ["publication", 2],
+      ["delivery", 3],
+      ["replay", 4],
+      ["cancelled replay", 4],
+    ] as const
+  ).flatMap(([phase, gatedCheck]) =>
+    (phase === "cancelled replay" ? [false] : [true, false]).map((revoke) => ({
+      phase,
+      gatedCheck,
+      revoke,
+      access: revoke ? "revoked" : "unchanged",
+    })),
+  );
+  it.live.each(cases)("$phase with $access recipient access", ({ phase, gatedCheck, revoke }) => {
+    const cancel = phase === "cancelled replay";
+    const replayPhase = cancel || phase === "replay";
+    return Effect.gen(function* () {
+      const scope = yield* Effect.scope;
+      const entered = yield* Deferred.make<void>();
+      const release = yield* Deferred.make<void>();
+      const readyToReplay = yield* Deferred.make<string>();
+      const finishRun = yield* Deferred.make<void>();
+      const prompts: string[] = [];
+      let permitted = true;
+      let checks = 0;
+      let recipientSample: boolean | undefined;
+      let lastRecipientSample: boolean | undefined;
+      let downstreamOutcome: "done" | "failed" | undefined;
+      const reply = "synthetic-recipient-result";
+      const policy = WorkflowAccessPolicy.make(
+        {
+          workflow: WORKFLOW,
+          project: PROJECT,
+          roles: new Map([
+            ["producer", { scopes: ["shared"], args: ["producer"] }],
+            ["recipient", { scopes: ["shared"], args: ["recipient"] }],
+            ["consumer", { scopes: ["shared"], args: ["consumer"] }],
+          ]),
+          steps: new Map([
+            ["produce", { role: "producer", brief: "source" }],
+            ["receive", { role: "recipient", brief: "recipient", from: ["produce"] }],
+            ["consume", { role: "consumer", brief: "consumer", from: ["receive"] }],
+          ]),
+          durable: {
+            revision: "recipient-race",
+            buildDigest: "a".repeat(64),
+            checkpointStep: "unused-checkpoint",
+            principals: new Map([
+              ["producer", "source-principal"],
+              ["recipient", "target-principal"],
+              ["consumer", "consumer-principal"],
+            ]),
+            authorize: (role, _scopes, operation) =>
+              Effect.gen(function* () {
+                if (role === "recipient") {
+                  recipientSample = permitted;
+                  return permitted;
+                }
+                if (operation === "handoff" && ++checks === gatedCheck) {
+                  yield* Deferred.succeed(entered, undefined);
+                  yield* Deferred.await(release).pipe(Effect.interruptible);
+                }
+                return true;
+              }),
+          },
+        },
+        {
+          scopes: new Set(["shared"]),
+          run: (_scopes, args, prompt) =>
+            Effect.sync(() => {
+              if (args[0] === "producer") return SHARED;
+              prompts.push(prompt);
+              return args[0] === "consumer" ? "consumer-result" : reply;
+            }),
+        },
+      );
+      const bound = policy.bind();
+      const unexpected = () => Effect.die("Protected agent reached ordinary dispatch");
+      const ordinaryAgents = WorkflowAgents.of({
+        start: unexpected,
+        result: unexpected,
+        interrupt: unexpected,
+      });
+      const protectedWorkflow = WorkflowAccessPolicy.protect(
+        workflow(WORKFLOW, { version: 1, payload: Schema.Struct({}) }, () =>
+          Effect.gen(function* () {
+            yield* agent("produce", { project: PROJECT, brief: "" });
+            const outcome = yield* agent.try("receive", { project: PROJECT, brief: "" });
+            if (replayPhase && outcome.outcome === "done") {
+              yield* Deferred.succeed(readyToReplay, outcome.thread.threadId);
+              yield* Deferred.await(finishRun);
+            }
+            if (phase === "publication") {
+              lastRecipientSample = recipientSample;
+              permitted = true;
+              const downstream = yield* agent.try("consume", { project: PROJECT, brief: "" });
+              downstreamOutcome = downstream.outcome;
+            }
+            return outcome.outcome === "done" ? outcome.value : outcome.outcome;
+          }),
+        ),
+      );
+      yield* Effect.gen(function* () {
+        const workflows = yield* Workflows;
+        const store = yield* Store.WorkflowStore;
+        const { runId } = yield* workflows.start(WORKFLOW, {}, { idempotencyKey: "race" });
+        const replayAgents = bound.wrap(ordinaryAgents, scope);
+        const replay = Effect.gen(function* () {
+          const threadId = yield* Deferred.await(readyToReplay);
+          const repeated = replayAgents.start({
+            key: `${runId}/receive/0`,
+            origin: { runId, workflow: WORKFLOW, step: "receive" },
+            title: "recipient",
+            prompt: "",
+            project: PROJECT,
+            outputSchema: undefined,
+            model: undefined,
+            environment: undefined,
+            thread: undefined,
+          });
+          if (revoke || cancel) {
+            expect((yield* Effect.flip(repeated)).reason).toBe(
+              cancel
+                ? "Isolated run is no longer active."
+                : "Current access refused isolated dispatch.",
+            );
+          } else {
+            expect(yield* repeated).toMatchObject({ threadId });
+          }
+        });
+        const replayFiber = replayPhase ? yield* Effect.forkChild(replay) : undefined;
+        yield* Deferred.await(entered);
+        const beforeRelease = recipientSample;
+        permitted = !revoke;
+        if (cancel) yield* workflows.cancel(runId);
+        yield* Deferred.succeed(release, undefined);
+        if (replayFiber !== undefined) {
+          yield* Fiber.join(replayFiber).pipe(
+            Effect.ensuring(Deferred.succeed(finishRun, undefined)),
+          );
+        }
+        yield* workflows.waitFor(runId, (run) => run.endedAt !== null);
+        expect(beforeRelease).toBe(true);
+        const blocked = revoke && phase !== "replay";
+        const expectedPrompts = revoke && phase === "dispatch" ? [] : [`recipient\n\n${SHARED}`];
+        if (phase === "publication" && !revoke) expectedPrompts.push(`consumer\n\n${reply}`);
+        expect(prompts).toEqual(expectedPrompts);
+        if (phase === "publication") expect(downstreamOutcome).toBe(revoke ? "failed" : "done");
+        const row = yield* store.run(runId);
+        expect(row?.status).toBe(cancel ? "cancelled" : "completed");
+        expect(row?.result_json).toBe(Store.jsonText(cancel ? null : blocked ? "failed" : reply));
+        const steps = yield* store.steps(runId);
+        const recipient = steps.find((row) => row.name === "receive");
+        if (blocked) {
+          expect(recipient?.result_json).toBeNull();
+          if (phase === "dispatch") expect(recipient?.thread_id).toBeNull();
+        } else {
+          expect(recipient?.result_json).toContain(reply);
+        }
+        expect(phase === "publication" ? lastRecipientSample : recipientSample).toBe(!revoke);
+      }).pipe(
+        Effect.provide(
+          WorkflowEngine.layer([protectedWorkflow], Store.layer, {
+            workflow: policy.workflow,
+            bind: () => bound,
+          }).pipe(Layer.provideMerge(Store.layer)),
+        ),
+        Effect.provideService(WorkflowAgents, ordinaryAgents),
+      );
+    }).pipe(
+      Effect.provide(SqlitePersistence.layerMemory),
+      Effect.scoped,
+      Effect.provide(Layer.mergeAll(NodeCrypto.layer, NodeServices.layer)),
+    );
+  });
+});
 
 it.live("keeps an interrupted protected admission quarantined under an unmarked definition", () =>
   Effect.gen(function* () {

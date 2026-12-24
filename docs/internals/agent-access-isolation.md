@@ -20,8 +20,12 @@ granted to the producer, even when two producers return identical text. The poli
 per-artifact provenance. It appends a producer's actual reply only after checking the configured
 edge, the producer's whole scope set and the current run's authorized result. This rule also
 preserves scope across chains of handoffs. A denied branch can use the existing `agent.try` outcome
-while independent steps continue. An exact native activity replay within the live engine receives
-its existing turn and cannot launch another process. A protected run needs a fresh key. Admission
+while independent steps continue. With durable authorization, T3 rechecks the recipient after the
+last producer check and before launching a handoff, reusing a turn on replay, recording a reply,
+or delivering one. A replay that passes those checks reuses its existing turn. The provider
+evaluates each grant separately. A producer grant can change during the recipient check, and a
+recipient grant can change between its final check and the local action. Revocation cannot erase
+content a recipient has already seen. A protected run needs a fresh key. Admission
 commits the run and its classification in one SQLite transaction before native dispatch. The
 classification survives removal or replacement of the loaded definition and is checked at native
 handler registration, including cluster journal recovery. The seal includes the workflow version,
