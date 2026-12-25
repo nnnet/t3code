@@ -1,0 +1,16 @@
+apps/server/src/mcp/OrchestratorMcpService.test.ts
+  h_e36c3d654edcfe 3343-3407
+apps/server/src/orchestration-v2/Orchestrator.ts
+  h_e36c3d654edcfe 115,11987-11991
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "02d3ec868651c7bc11188012de05c2a7b151b69b",
+  "prompts": {},
+  "humans": {
+    "h_e36c3d654edcfe": {
+      "author": "nnnet <21066097+nnnet@users.noreply.github.com>"
+    }
+  }
+}
