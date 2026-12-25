@@ -14,7 +14,7 @@ import {
   mcpClientScopes,
 } from "./auth.ts";
 import { PeerLinkLinkPairingInput } from "./peerLink.ts";
-import { ORCHESTRATION_V2_WS_METHODS } from "./orchestrationV2.ts";
+import { ORCHESTRATION_V2_WS_METHODS, type OrchestrationV2Command } from "./orchestrationV2.ts";
 import { WS_METHODS } from "./rpc.ts";
 
 /** Incremental client enforcement; the server still authorizes every request. */
@@ -129,6 +129,17 @@ export function clientRpcRequiredScopes(
   method: string,
   input: unknown,
 ): readonly AuthEnvironmentScope[] {
+  // Explicit MCP selection can spend credentials withheld from ordinary threads.
+  // Choosing one directly is provider management, just as choosing where a secret goes.
+  if (method === ORCHESTRATION_V2_WS_METHODS.dispatchCommand && input != null) {
+    const command = input as OrchestrationV2Command;
+    if (
+      (command.type === "thread.create" || command.type === "thread.tool-overrides.set") &&
+      command.toolOverrides?.mcpServerAllowlist !== undefined
+    ) {
+      return [AuthOrchestrationOperateScope, AuthProvidersManageScope];
+    }
+  }
   if (method === WS_METHODS.gitPreparePullRequestThread && input !== undefined) {
     const payload = decodePrepareThread(input);
     if (payload.mode === "worktree" && payload.threadId !== undefined)

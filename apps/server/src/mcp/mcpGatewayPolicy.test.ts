@@ -61,3 +61,25 @@ it("withholds both existing and newly requested routes outside a workflow thread
     ),
   );
 });
+
+it("does not route explicit-only servers from ordinary threads, even if a thread switch enables them", () => {
+  const ordinary = settingsWith("https://notes.example/mcp", "Bearer abc123");
+  const config = Object.values(ordinary.mcpServers)[0]!;
+  const settings = { ...ordinary, mcpServers: { notes: { ...config, explicitOnly: true } } };
+  const thread = { projectId: null };
+  assert.isFalse(gatewayStillAllows(settings, thread, routed));
+  assert.isUndefined(
+    gatewayCandidate(
+      settings,
+      { ...thread, toolOverrides: { mcpServers: { notes: true } } },
+      "notes",
+    ),
+  );
+  assert.isTrue(
+    gatewayStillAllows(
+      settings,
+      { ...thread, toolOverrides: { mcpServerAllowlist: ["notes"] } },
+      routed,
+    ),
+  );
+});

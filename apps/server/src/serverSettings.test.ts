@@ -1680,6 +1680,7 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))("server settings"
           defaultRuntimeMode: "full-access",
           mcpServers: {
             linear: {
+              explicitOnly: true,
               url: "https://mcp.linear.app/mcp",
               headers: { Authorization: "Bearer hand-edited" },
             },
@@ -1695,7 +1696,9 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))("server settings"
             },
           },
           projectSettingsOverrides: {
-            "project-a": { mcpServers: { tracker: { command: "tracker-mcp" } } },
+            "project-a": {
+              mcpServers: { tracker: { command: "tracker-mcp", explicitOnly: true } },
+            },
           },
         });
         yield* fileSystem.writeFileString(serverConfig.settingsPath, file);
@@ -1707,6 +1710,7 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))("server settings"
         assert.deepEqual(settings.mcpServers, {
           linear: {
             enabled: true,
+            explicitOnly: true,
             transport: {
               type: "http",
               url: "https://mcp.linear.app/mcp",
@@ -1740,6 +1744,7 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))("server settings"
           settings.projectSettingsOverrides[ProjectId.make("project-a")]?.mcpServers?.tracker,
           {
             enabled: true,
+            explicitOnly: true,
             transport: { type: "stdio", command: "tracker-mcp", args: [], env: [] },
           },
         );
@@ -1754,6 +1759,7 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))("server settings"
           server?.transport.type === "http" ? server.transport.headers : [];
         const clientSecret = (server: (typeof settings.mcpServers)[string] | undefined) =>
           server?.transport.type === "http" ? server.transport.oauth?.clientSecret : undefined;
+        assert.isTrue(forClient.mcpServers.linear?.explicitOnly);
         assert.deepEqual(headers(forClient.mcpServers.linear), [
           { name: "Authorization", value: "", sensitive: true, valueRedacted: true },
         ]);

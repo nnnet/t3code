@@ -1016,3 +1016,53 @@ it.effect("requires provider management to send /logout through chat", () =>
     ]);
   }).pipe(Effect.scoped),
 );
+
+it.effect("only provider managers can explicitly select MCP servers by direct RPC", () =>
+  Effect.gen(function* () {
+    const group = WsRpcGroup.omit(
+      ...[...WsRpcGroup.requests.keys()].filter(
+        (
+          tag,
+        ): tag is Exclude<
+          keyof typeof RPC_REQUIRED_SCOPES,
+          typeof ORCHESTRATION_V2_WS_METHODS.dispatchCommand
+        > => tag !== ORCHESTRATION_V2_WS_METHODS.dispatchCommand,
+      ),
+    );
+    const handled: string[] = [];
+    const handler = group.toLayerHandler(ORCHESTRATION_V2_WS_METHODS.dispatchCommand, (command) =>
+      Effect.sync(() => {
+        handled.push(command.commandId);
+        return { sequence: 1 };
+      }),
+    );
+    const scoped = {
+      type: "thread.tool-overrides.set" as const,
+      commandId: CommandId.make("scoped"),
+      threadId: ThreadId.make("thread"),
+      toolOverrides: { mcpServerAllowlist: ["notes"] },
+    };
+    const operator = yield* RpcTest.makeClient(group).pipe(
+      Effect.provide(Layer.merge(handler, RpcAuthorization.layer([AuthOrchestrationOperateScope]))),
+    );
+    const dispatch = operator[ORCHESTRATION_V2_WS_METHODS.dispatchCommand];
+    expect(yield* dispatch(scoped).pipe(Effect.flip)).toMatchObject({
+      requiredPermission: AuthProvidersManageScope,
+    });
+    yield* dispatch({
+      ...scoped,
+      commandId: CommandId.make("ordinary"),
+      toolOverrides: { mcpServers: { notes: true } },
+    });
+    const manager = yield* RpcTest.makeClient(group).pipe(
+      Effect.provide(
+        Layer.merge(
+          handler,
+          RpcAuthorization.layer([AuthOrchestrationOperateScope, AuthProvidersManageScope]),
+        ),
+      ),
+    );
+    yield* manager[ORCHESTRATION_V2_WS_METHODS.dispatchCommand](scoped);
+    expect(handled).toEqual(["ordinary", "scoped"]);
+  }).pipe(Effect.scoped),
+);

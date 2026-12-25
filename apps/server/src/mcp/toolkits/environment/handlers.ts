@@ -219,8 +219,10 @@ const mcpServerConfig = Effect.fn("EnvironmentToolkit.mcpServerConfig")(function
             ...(clientSecret === undefined ? {} : { clientSecret }),
           },
         };
+  const explicitOnly = existing?.explicitOnly;
   return {
     enabled: server.enabled ?? true,
+    ...(explicitOnly === undefined ? {} : { explicitOnly }),
     transport:
       server.command === undefined
         ? { type: "http" as const, url: server.url!, headers: variables, ...oauth }
@@ -359,6 +361,19 @@ export const layer = McpToolAccess.toLayer(EnvironmentToolkit, {
           isManagedSettingPath(settings.managedPolicy, "eagerMcpServers")
         )
           return yield* invalid("A policy sets which servers start with every session.");
+        const own =
+          projectId === undefined
+            ? current.mcpServers[name]
+            : current.projectSettingsOverrides[projectId]?.mcpServers?.[name];
+        const inherited = current.mcpServers[name];
+        if (
+          scope.thread !== undefined &&
+          (own?.explicitOnly === true || inherited?.explicitOnly === true)
+        ) {
+          return yield* invalid(
+            "Explicit-only MCP servers are managed by the environment owner, outside agent threads.",
+          );
+        }
         if (projectId !== undefined) {
           yield* requireProject(projectId);
           const entry =

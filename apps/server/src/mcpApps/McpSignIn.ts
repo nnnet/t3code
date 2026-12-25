@@ -51,7 +51,7 @@ import * as McpSignInNotices from "../mcp/McpSignInNotices.ts";
 import * as ProjectionStore from "../orchestration-v2/ProjectionStore.ts";
 import * as ServerSettings from "../serverSettings.ts";
 import { parseCredentialDestination } from "../mcp/mcpUpstreamDestination.ts";
-import { resolveAgentTools } from "../mcp/resolveAgentTools.ts";
+import { resolveProjectSettings } from "@t3tools/shared/projectSettings";
 import * as ProviderSessionManager from "../orchestration-v2/ProviderSessionManager.ts";
 import * as ThreadManagementService from "../orchestration-v2/ThreadManagementService.ts";
 
@@ -469,7 +469,9 @@ const make = Effect.gen(function* () {
     const current = yield* settings.value.getSettings;
     // Every configured server, switched off ones included, so a sign-in they hold can go.
     const switchedOn = new Set(
-      resolveAgentTools(current, projectId ?? null).servers.map((server) => server.name),
+      Object.entries(resolveProjectSettings(current, projectId ?? null).settings.mcpServers)
+        .filter(([, server]) => server.enabled)
+        .map(([name]) => name),
     );
     const own =
       projectId === undefined

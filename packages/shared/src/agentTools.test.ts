@@ -140,6 +140,51 @@ describe("thread tool overrides", () => {
     expect(isMcpServerAllowlist(["https://example.com/token"])).toBe(false);
     expect(isMcpServerAllowlist(["t3-code"])).toBe(false);
   });
+  it("only exposes explicit-only servers when a thread selects them, never through an ordinary switch", () => {
+    const roles = {
+      disabledSkills: [],
+      mcpServers: {
+        "notes-a": { ...linear, explicitOnly: true },
+        "notes-b": { ...supabase, explicitOnly: true },
+        normal: linear,
+        disabled: { ...linear, enabled: false, explicitOnly: true },
+      },
+    };
+    const enabled = (tools: typeof roles) =>
+      Object.entries(tools.mcpServers)
+        .filter(([, server]) => server.enabled)
+        .map(([name]) => name);
+    expect(enabled(applyThreadToolOverrides(roles, undefined))).toEqual(["normal"]);
+    expect(
+      enabled(applyThreadToolOverrides(roles, { mcpServers: { "notes-a": true, disabled: true } })),
+    ).toEqual(["normal"]);
+    expect(
+      enabled(applyThreadToolOverrides(roles, { mcpServerAllowlist: ["notes-b", "disabled"] })),
+    ).toEqual(["notes-b"]);
+    expect(enabled(applyThreadToolOverrides(roles, { mcpServerAllowlist: [] }))).toEqual([]);
+  });
+  it("keeps explicit-only policy on a project-defined server and through an inherited switch", () => {
+    const settings = {
+      ...DEFAULT_SERVER_SETTINGS,
+      mcpServers: { "notes-a": { ...linear, explicitOnly: true } },
+      projectSettingsOverrides: {
+        [projectId]: {
+          mcpServers: {
+            "notes-a": { enabled: true, explicitOnly: false },
+            "notes-b": { ...supabase, explicitOnly: true },
+          },
+        },
+      },
+    };
+    const effective = resolveProjectSettings(settings, projectId).settings;
+    expect(effective.mcpServers["notes-a"]?.explicitOnly).toBe(true);
+    expect(effective.mcpServers["notes-b"]?.explicitOnly).toBe(true);
+    expect(
+      Object.values(applyThreadToolOverrides(effective, undefined).mcpServers).every(
+        (server) => !server.enabled,
+      ),
+    ).toBe(true);
+  });
 });
 
 describe("mcpServers patches", () => {
@@ -156,6 +201,22 @@ describe("mcpServers patches", () => {
 
     // A stdio server edited into an http one keeps no stdio fields.
     expect(next.mcpServers).toEqual({ supabase: switched });
+  });
+
+  it("keeps explicit-only settings when an older editor omits the field", () => {
+    const current = {
+      ...DEFAULT_SERVER_SETTINGS,
+      mcpServers: { notes: { ...linear, explicitOnly: true } },
+    };
+    expect(
+      applyServerSettingsPatch(current, { mcpServers: { notes: linear } }).mcpServers.notes
+        ?.explicitOnly,
+    ).toBe(true);
+    expect(
+      applyServerSettingsPatch(current, {
+        mcpServers: { notes: { ...linear, explicitOnly: false } },
+      }).mcpServers.notes?.explicitOnly,
+    ).toBe(false);
   });
 
   it("needs provider management to define a server, not to switch one for a project", () => {

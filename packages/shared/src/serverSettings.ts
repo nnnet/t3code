@@ -281,6 +281,18 @@ function pickOverrideKeys(entry: ProjectSettingsOverrides | undefined, known: bo
   );
 }
 
+/** A client that doesn't know the opt-in flag must not turn a restricted server
+ * into an ordinary one when editing its transport. An explicit false changes the flag. */
+function keepMcpExplicitOnly<
+  T extends { readonly explicitOnly?: boolean; readonly transport?: unknown },
+>(previous: T | undefined, next: T): T {
+  return previous?.explicitOnly === true &&
+    next.explicitOnly === undefined &&
+    next.transport !== undefined
+    ? { ...next, explicitOnly: true }
+    : next;
+}
+
 // Older clients omit providerInstances during whole-entry replacement; preserve it to avoid wiping overrides.
 function mergeProjectSettingsOverridesPatch(
   current: Readonly<Record<string, ProjectSettingsOverrides>>,
@@ -297,6 +309,16 @@ function mergeProjectSettingsOverridesPatch(
       // Preserve downgraded storage, but reject new unknown writes so clients can detect unsupported settings.
       ...pickOverrideKeys(current[projectId], false),
       ...pickOverrideKeys(entry, true),
+      ...(entry.mcpServers === undefined
+        ? {}
+        : {
+            mcpServers: Object.fromEntries(
+              Object.entries(entry.mcpServers).map(([name, server]) => [
+                name,
+                keepMcpExplicitOnly(current[projectId]?.mcpServers?.[name], server),
+              ]),
+            ),
+          }),
       ...(Object.hasOwn(entry, "providerInstances") || storedProviderInstances === undefined
         ? {}
         : { providerInstances: storedProviderInstances }),
@@ -408,10 +430,11 @@ export function setProjectMcpServer(
   const entry = settings.projectSettingsOverrides[projectId];
   if (server === null && !Object.hasOwn(entry?.mcpServers ?? {}, name)) return settings;
   const { [name]: replaced, ...others } = entry?.mcpServers ?? {};
-  const kept =
+  const startupKept =
     server?.transport && server.eager === undefined && replaced?.eager !== undefined
       ? { ...server, eager: replaced.eager }
       : server;
+  const kept = startupKept === null ? null : keepMcpExplicitOnly(replaced, startupKept);
   return {
     ...settings,
     projectSettingsOverrides: {
@@ -738,7 +761,17 @@ export function applyServerSettingsPatch(
     // Each server is replaced whole: deepMerge would mix a stdio and an http
     // transport, or keep a variable the client removed.
     ...(mcpServersPatch !== undefined
-      ? { mcpServers: mergeSettingsEntries(current.mcpServers, mcpServersPatch) }
+      ? {
+          mcpServers: mergeSettingsEntries(
+            current.mcpServers,
+            Object.fromEntries(
+              Object.entries(mcpServersPatch).map(([name, server]) => [
+                name,
+                server === null ? null : keepMcpExplicitOnly(current.mcpServers[name], server),
+              ]),
+            ),
+          ),
+        }
       : {}),
     ...(patch.disabledSkills !== undefined ? { disabledSkills: patch.disabledSkills } : {}),
     ...(patch.sourceControlWriterModelSelection !== undefined

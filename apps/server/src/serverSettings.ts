@@ -655,10 +655,11 @@ function readMcpServerSnippet(entry: unknown): unknown {
       : entry.disabled === true
         ? { enabled: false }
         : {};
+  const explicitOnly = "explicitOnly" in entry ? { explicitOnly: entry.explicitOnly } : {};
   if (typeof entry.command === "string") {
     const { args, env } = entry;
     const transport = { type: "stdio", command: entry.command, args, env: variables(env) };
-    return { ...enabled, transport: withoutUndefined(transport) };
+    return { ...enabled, ...explicitOnly, transport: withoutUndefined(transport) };
   }
   // Google's docs and some editors write `serverUrl`.
   const url = typeof entry.url === "string" ? entry.url : entry.serverUrl;
@@ -673,7 +674,7 @@ function readMcpServerSnippet(entry: unknown): unknown {
           ? { ...oauth, clientSecret: { value: oauth.clientSecret, sensitive: true } }
           : oauth,
     };
-    return { ...enabled, transport: withoutUndefined(transport) };
+    return { ...enabled, ...explicitOnly, transport: withoutUndefined(transport) };
   }
   return entry;
 }

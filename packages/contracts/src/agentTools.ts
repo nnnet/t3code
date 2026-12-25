@@ -105,6 +105,8 @@ export const McpServerTransport = Schema.Union([McpStdioTransport, McpHttpTransp
 export type McpServerTransport = typeof McpServerTransport.Type;
 
 export const McpServerConfig = Schema.Struct({
+  /** Only threads explicitly selecting this enabled server receive it. Omitted follows defaults. */
+  explicitOnly: Schema.optionalKey(Schema.Boolean),
   enabled: Schema.Boolean.pipe(Schema.withDecodingDefault(Effect.succeed(true))),
   transport: McpServerTransport,
 });
@@ -116,6 +118,8 @@ export type McpServerConfig = typeof McpServerConfig.Type;
  * one it only switches the inherited server on or off for the project.
  */
 export const McpServerProjectOverride = Schema.Struct({
+  /** Only applies to a server this project defines, not a switch on an inherited server. */
+  explicitOnly: Schema.optionalKey(Schema.Boolean),
   enabled: Schema.Boolean.pipe(Schema.withDecodingDefault(Effect.succeed(true))),
   transport: Schema.optionalKey(McpServerTransport),
   /** Whether the project's own command server starts with every session. Unset follows `eagerMcpServers`. */

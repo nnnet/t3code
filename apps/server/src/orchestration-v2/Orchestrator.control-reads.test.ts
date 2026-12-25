@@ -580,6 +580,18 @@ it.effect("a change to a thread's tool overrides waits for its work and replaces
     const unchanged = CommandId.make("tool-overrides:unchanged");
     yield* setOverrides(unchanged);
     assert.deepEqual(yield* outbox.listByCommandId(unchanged), []);
+    const oldClient = CommandId.make("tool-overrides:old-client");
+    yield* orchestrator.dispatch({
+      type: "thread.tool-overrides.set",
+      commandId: oldClient,
+      threadId,
+      toolOverrides: { mcpServers: { github: true } },
+    });
+    assert.deepEqual((yield* projections.getThreadProjection(threadId)).thread.toolOverrides, {
+      mcpServers: { github: true },
+      mcpServerAllowlist: ["github"],
+    });
+    assert.deepEqual(yield* outbox.listByCommandId(oldClient), []);
   }).pipe(Effect.provide(layerTest)),
 );
 

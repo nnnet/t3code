@@ -5946,9 +5946,21 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     }
     // A repaired project folder keeps the thread's path fields, but live sessions still run in the old folder.
     const workspaceSessionsDetach = workspaceChanged || command.type === "thread.workspace.move";
+    // Older clients send the switches they know. Omitting the allowlist must not
+    // silently broaden a workflow thread's MCP selection.
+    const nextToolOverrides =
+      command.type === "thread.tool-overrides.set"
+        ? {
+            ...command.toolOverrides,
+            ...(command.toolOverrides.mcpServerAllowlist === undefined &&
+            thread.toolOverrides?.mcpServerAllowlist !== undefined
+              ? { mcpServerAllowlist: thread.toolOverrides.mcpServerAllowlist }
+              : {}),
+          }
+        : undefined;
     const toolOverridesChanged =
       command.type === "thread.tool-overrides.set" &&
-      !threadToolOverridesEqual(command.toolOverrides, thread.toolOverrides);
+      !threadToolOverridesEqual(nextToolOverrides, thread.toolOverrides);
     const needsProviderState =
       toolOverridesChanged ||
       command.type === "thread.runtime-mode.set" ||
@@ -6364,7 +6376,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           };
         }
         case "thread.tool-overrides.set":
-          return { ...thread, toolOverrides: command.toolOverrides };
+          return { ...thread, toolOverrides: nextToolOverrides ?? command.toolOverrides };
         case "thread.group.set":
           return groupSnoozedUntil === null
             ? { ...thread, group: command.group }

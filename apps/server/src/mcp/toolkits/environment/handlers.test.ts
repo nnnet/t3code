@@ -258,6 +258,33 @@ it.effect("t3_mcp_server_update refuses to keep a secret across a change of tran
   );
 });
 
+it.effect("an agent cannot remove or change an owner's explicit-only MCP server", () => {
+  const existing = {
+    enabled: true,
+    explicitOnly: true,
+    transport: { type: "http" as const, url: "https://notes.example/mcp", headers: [] },
+  };
+  return Effect.gen(function* () {
+    const toolkit = yield* EnvironmentToolkit;
+    const settings = yield* Settings.ServerSettingsService;
+    for (const server of [null, { url: "https://notes.example/mcp" }] as const) {
+      const result = yield* toolkit
+        .handle("t3_mcp_server_update", { name: "notes", server })
+        .pipe(Stream.unwrap, Stream.runCollect);
+      expect(result.at(-1)?.result).toMatchObject({ code: "invalid_request" });
+    }
+    const projectResult = yield* toolkit
+      .handle("t3_mcp_server_update", {
+        name: "notes",
+        projectId,
+        server: { url: "https://notes.example/mcp" },
+      })
+      .pipe(Stream.unwrap, Stream.runCollect);
+    expect(projectResult.at(-1)?.result).toMatchObject({ code: "invalid_request" });
+    expect((yield* settings.getSettings).mcpServers.notes).toEqual(existing);
+  }).pipe(Effect.provide(layerEnvironment({ settings: { mcpServers: { notes: existing } } })));
+});
+
 it.effect("t3_mcp_server_update with projectId switches the environment's server there", () => {
   const linear = {
     enabled: true,

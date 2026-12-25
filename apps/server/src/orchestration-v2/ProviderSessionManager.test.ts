@@ -2691,20 +2691,27 @@ it.effect(
         url: "https://notes.invalid/mcp",
         headers: [{ name: "Authorization", value: "Bearer fixture-a", sensitive: true }],
       };
-      const captured = yield* runBrowserAccessScenario({
+      const settings = {
         enableAgentBrowserAccess: false,
         projectOverride: false,
-        toolOverrides: { mcpServerAllowlist: ["notes-a"] },
         mcpServers: {
-          "notes-a": { enabled: true, transport },
+          "notes-a": { enabled: true, explicitOnly: true, transport },
           "newly-added": {
             enabled: true,
+            explicitOnly: true,
             transport: {
               ...transport,
               headers: [{ name: "Authorization", value: "Bearer fixture-b", sensitive: true }],
             },
           },
         },
+      };
+      const ordinary = yield* runBrowserAccessScenario(settings);
+      assert.isDefined(ordinary);
+      assert.deepEqual(ordinary?.tools?.servers.map((server) => server.name) ?? [], []);
+      const captured = yield* runBrowserAccessScenario({
+        ...settings,
+        toolOverrides: { mcpServerAllowlist: ["notes-a"] },
       });
       assert.isDefined(captured);
       assert.deepEqual(

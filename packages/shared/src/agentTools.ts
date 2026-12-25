@@ -99,7 +99,8 @@ export function applyThreadToolOverrides<Tools extends EffectiveTools>(
   if (
     Object.keys(servers).length === 0 &&
     Object.keys(skills).length === 0 &&
-    allowlist === undefined
+    allowlist === undefined &&
+    !Object.values(effective.mcpServers).some((server) => server.explicitOnly === true)
   )
     return effective;
   const mcpServers = Object.fromEntries(
@@ -110,9 +111,11 @@ export function applyThreadToolOverrides<Tools extends EffectiveTools>(
             ...server,
             enabled: server.enabled && allowlist.includes(name) && servers[name] !== false,
           }
-        : Object.hasOwn(servers, name)
-          ? { ...server, enabled: servers[name]! }
-          : server,
+        : server.explicitOnly === true
+          ? { ...server, enabled: false }
+          : Object.hasOwn(servers, name)
+            ? { ...server, enabled: servers[name]! }
+            : server,
     ]),
   ) as Tools["mcpServers"];
   const disabledSkills = mergeProjectDisabledSkills(

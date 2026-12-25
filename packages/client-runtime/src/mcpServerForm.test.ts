@@ -44,6 +44,11 @@ describe("MCP server form", () => {
     });
   });
 
+  it("preserves the owner's explicit-only flag when editing other settings", () => {
+    const restricted = { ...saved, explicitOnly: true };
+    expect(draftConfig(draftOf("tracker", restricted.transport), restricted)).toEqual(restricted);
+  });
+
   it("keeps arguments exactly unless they're edited", () => {
     const args = ["--label", "", "two\nlines"];
     const draft = draftOf("notes", { type: "stdio", command: "notes-mcp", args, env: [] });

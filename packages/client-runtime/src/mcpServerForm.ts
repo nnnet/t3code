@@ -351,7 +351,7 @@ function argumentsOf({ args, savedArgs }: McpServerDraft): ReadonlyArray<string>
 /** The config to save. `previous` is the server being edited or imported: its switch carries over. */
 export function draftConfig(
   draft: McpServerDraft,
-  previous?: Pick<McpServerConfig, "enabled">,
+  previous?: Pick<McpServerConfig, "enabled" | "explicitOnly">,
 ): McpServerConfig {
   const savedUnder = draft.name.trim();
   const variables = draft.variables.map((variable) => variableOf(savedUnder, variable));
@@ -372,7 +372,11 @@ export function draftConfig(
             return oauth === undefined ? {} : { oauth };
           })(),
         };
-  return { enabled: previous?.enabled ?? true, transport };
+  return {
+    enabled: previous?.enabled ?? true,
+    ...(previous?.explicitOnly === undefined ? {} : { explicitOnly: previous.explicitOnly }),
+    transport,
+  };
 }
 
 /**
