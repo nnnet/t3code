@@ -1,0 +1,52 @@
+apps/server/src/auth/RpcAuthorization.test.ts
+  h_e36c3d654edcfe 1019-1068
+apps/server/src/mcp/mcpGatewayPolicy.test.ts
+  h_e36c3d654edcfe 64-85
+apps/server/src/mcp/toolkits/environment/handlers.test.ts
+  h_e36c3d654edcfe 261-287
+apps/server/src/mcp/toolkits/environment/handlers.ts
+  h_e36c3d654edcfe 222,225,364-376
+apps/server/src/mcpApps/McpSignIn.ts
+  h_e36c3d654edcfe 54,472-474
+apps/server/src/orchestration-v2/Orchestrator.control-reads.test.ts
+  h_e36c3d654edcfe 583-594
+apps/server/src/orchestration-v2/Orchestrator.ts
+  h_e36c3d654edcfe 5949-5960,5963,6379
+apps/server/src/orchestration-v2/ProviderSessionManager.test.ts
+  h_e36c3d654edcfe 2694,2698,2701,2708-2714
+apps/server/src/serverSettings.test.ts
+  h_e36c3d654edcfe 1683,1699-1701,1713,1747,1762
+apps/server/src/serverSettings.ts
+  h_e36c3d654edcfe 658,662,677
+docs/user/workflows.md
+  h_e36c3d654edcfe 96
+packages/client-runtime/src/mcpServerForm.test.ts
+  h_e36c3d654edcfe 47-51
+packages/client-runtime/src/mcpServerForm.ts
+  h_e36c3d654edcfe 354,375-379
+packages/contracts/src/agentTools.ts
+  h_e36c3d654edcfe 108-109,121-122
+packages/contracts/src/clientRpcPermissions.ts
+  h_e36c3d654edcfe 17,132-142
+packages/shared/src/agentTools.test.ts
+  h_e36c3d654edcfe 143-187,206-221
+packages/shared/src/agentTools.ts
+  h_e36c3d654edcfe 102-103,114-118
+packages/shared/src/projectSettings.ts
+  h_e36c3d654edcfe 224-228
+packages/shared/src/serverSettings.ts
+  h_e36c3d654edcfe 284-295,312-321,433,437,764-774
+skills/t3-workflows/SKILL.md
+  h_e36c3d654edcfe 173
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "35a4b799136e47468ece51946dd538811ff69c9d",
+  "prompts": {},
+  "humans": {
+    "h_e36c3d654edcfe": {
+      "author": "nnnet <21066097+nnnet@users.noreply.github.com>"
+    }
+  }
+}
