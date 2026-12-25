@@ -3340,6 +3340,71 @@ it.layer(layerMcpSupportBase)("OrchestratorMcpService provider resolution", (it)
       }),
   );
 
+  it.effect.each([false, true])(
+    "local delegate_task preserves ordinary switches without inheriting an explicit MCP selection (scoped: %s)",
+    (scoped) =>
+      Effect.gen(function* () {
+        const driver = ProviderDriverKind.make("codex");
+        const toolOverrides = {
+          mcpServers: { restricted: false },
+          skills: { "private-skill": false },
+          ...(scoped ? { mcpServerAllowlist: ["role-memory"] } : {}),
+        };
+        const layerTest = layerIsolatedMcpEnvironment({
+          name: "mcp-delegated-tools",
+          adapters: [makeStubAdapter(codexInstanceId, driver)],
+          settings: {
+            providerInstances: { [codexInstanceId]: { driver: "codex", enabled: true } },
+          },
+          providers: [providerSnapshot({ instanceId: codexInstanceId, driver, model: "gpt-5.4" })],
+        });
+        yield* Effect.gen(function* () {
+          const orchestrator = yield* Orchestrator.OrchestratorV2;
+          const service = yield* OrchestratorMcpService.OrchestratorMcpService;
+          yield* orchestrator.dispatch({
+            type: "thread.create",
+            createdBy: "user",
+            creationSource: "web",
+            commandId: CommandId.make("parent:create"),
+            threadId: parentThreadId,
+            projectId,
+            title: "MCP parent",
+            modelSelection: { instanceId: codexInstanceId, model: "gpt-5.4" },
+            runtimeMode: "full-access",
+            interactionMode: "default",
+            branch: null,
+            worktreePath: null,
+            toolOverrides,
+          });
+          yield* orchestrator.dispatch({
+            type: "message.dispatch",
+            createdBy: "user",
+            creationSource: "web",
+            commandId: CommandId.make("parent:start"),
+            threadId: parentThreadId,
+            messageId: MessageId.make("parent:message"),
+            text: "Delegate a review.",
+            attachments: [],
+            dispatchMode: { type: "start_immediately" },
+          });
+          yield* service.delegateTask(scope, {
+            task: "Review the change.",
+            mode: "async",
+            clientRequestId: "delegate-tool-scope",
+          });
+          const parent = yield* orchestrator.getThreadProjection(parentThreadId);
+          const task = parent.subagents.find((subagent) => subagent.origin === "app_owned");
+          assert.isNotNull(task?.childThreadId);
+          const child = yield* orchestrator.getThreadProjection(task!.childThreadId!);
+          assert.deepEqual(child.thread.toolOverrides, {
+            ...toolOverrides,
+            ...(scoped ? { mcpServerAllowlist: [] } : {}),
+          });
+          assert.deepEqual(parent.thread.toolOverrides, toolOverrides);
+        }).pipe(Effect.provide(layerTest));
+      }),
+  );
+
   it.effect.each(["local", "remote"] as const)(
     "a blocking %s delegation cancelled mid-wait wakes its parent like an async task",
     (placement) =>

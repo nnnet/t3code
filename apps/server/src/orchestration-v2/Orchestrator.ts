@@ -112,7 +112,7 @@ import {
   legacyThreadPullRequestKey,
 } from "../sourceControl/threadPullRequests.ts";
 import * as KeyedLock from "@t3tools/shared/KeyedLock";
-import { threadToolOverridesEqual } from "@t3tools/shared/agentTools";
+import { childThreadToolOverrides, threadToolOverridesEqual } from "@t3tools/shared/agentTools";
 import { modelSelectionsEqual } from "@t3tools/shared/model";
 import { countProjectMonogramGraphemes } from "@t3tools/shared/projectMonogram";
 import { expandAssistantCitationsForProvider } from "@t3tools/shared/assistantCitations";
@@ -11984,6 +11984,11 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         }),
         runtimeMode: command.runtimeMode,
         interactionMode: command.interactionMode,
+        // A T3-delegated worker has its own provider session. Keep ordinary thread switches,
+        // but do not grant the workflow parent's explicitly selected MCP servers.
+        ...(parentProjection.thread.toolOverrides === undefined
+          ? {}
+          : { toolOverrides: childThreadToolOverrides(parentProjection.thread.toolOverrides) }),
         ...(command.workspaceStrategy === undefined ? {} : { branch: null, worktreePath: null }),
       };
       const task: OrchestrationV2Subagent = {
