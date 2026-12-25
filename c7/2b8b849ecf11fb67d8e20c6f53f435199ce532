@@ -1,0 +1,46 @@
+apps/server/src/mcp/OrchestratorMcpService.ts
+  h_e36c3d654edcfe 1,4024
+apps/server/src/mcp/mcpGatewayPolicy.test.ts
+  h_e36c3d654edcfe 5,47-63
+apps/server/src/mcp/toolkits/project/handlers.test.ts
+  h_e36c3d654edcfe 543-576
+apps/server/src/mcp/toolkits/project/handlers.ts
+  h_e36c3d654edcfe 1,688-691
+apps/server/src/orchestration-v2/Orchestrator.control-reads.test.ts
+  h_e36c3d654edcfe 560,573
+apps/server/src/orchestration-v2/ProviderSessionManager.test.ts
+  h_e36c3d654edcfe 2685-2717
+apps/server/src/workflows/WorkflowAgentLinks.test.ts
+  h_e36c3d654edcfe 265-285
+apps/server/src/workflows/WorkflowAgentLinks.ts
+  h_e36c3d654edcfe 196-200
+apps/server/src/workflows/WorkflowAgentThreads.ts
+  h_e36c3d654edcfe 42,209-216,248
+apps/server/src/workflows/WorkflowAgents.ts
+  h_e36c3d654edcfe 4,38-63,97
+apps/server/src/workflows/Workflows.test.ts
+  h_e36c3d654edcfe 42-47,358-378,1612-1671,1694
+apps/server/src/workflows/workflowAgent.ts
+  h_e36c3d654edcfe 2,43-44,90,102,223-232,256-257,263
+docs/user/workflows.md
+  h_e36c3d654edcfe 95-96
+packages/contracts/src/agentTools.ts
+  h_e36c3d654edcfe 149-154,162-164
+packages/shared/src/agentTools.test.ts
+  h_e36c3d654edcfe 1-2,12-16,20-21,118-142
+packages/shared/src/agentTools.ts
+  h_e36c3d654edcfe 66-76,82-84,98-104,108-115,124-136
+skills/t3-workflows/SKILL.md
+  h_e36c3d654edcfe 173
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "c72b8b849ecf11fb67d8e20c6f53f435199ce532",
+  "prompts": {},
+  "humans": {
+    "h_e36c3d654edcfe": {
+      "author": "nnnet <21066097+nnnet@users.noreply.github.com>"
+    }
+  }
+}
