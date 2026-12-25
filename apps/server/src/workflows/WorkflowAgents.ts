@@ -1,6 +1,7 @@
 // oxlint-disable-next-line effecttsgo/node-builtin-import -- Effect's Digest is effectful; a sync hash keeps agentMessageId a plain function.
 import * as NodeCrypto from "node:crypto";
 
+import { McpServerAllowlist, type ThreadToolOverrides } from "@t3tools/contracts/agentTools";
 import type { ModelSelection } from "@t3tools/contracts/modelSelection";
 import type { OrchestrationV2ThreadLaunchWorkspaceStrategy } from "@t3tools/contracts/orchestrationV2";
 import type { ProviderInteractionMode, RuntimeMode } from "@t3tools/contracts/providerPolicy";
@@ -34,6 +35,32 @@ export interface AgentLaunch {
   readonly workspace?: OrchestrationV2ThreadLaunchWorkspaceStrategy | undefined;
   readonly runtimeMode?: RuntimeMode | undefined;
   readonly interactionMode?: ProviderInteractionMode | undefined;
+  /** Names of already-configured T3 MCP servers for this new thread; absent follows settings. */
+  readonly mcpServerAllowlist?: ThreadToolOverrides["mcpServerAllowlist"] | undefined;
+}
+
+const isMcpServerAllowlist = Schema.is(McpServerAllowlist);
+
+/** Validate a named selection without materializing credentials in workflow data.
+ * An existing thread is an idempotent retry; use its recorded selection, not new defaults.
+ */
+export function workflowMcpScopeError(
+  selected: NonNullable<ThreadToolOverrides["mcpServerAllowlist"]>,
+  servers: Readonly<Record<string, { readonly enabled: boolean }>>,
+  existing: { readonly toolOverrides?: ThreadToolOverrides | undefined } | null,
+): string | undefined {
+  if (!isMcpServerAllowlist(selected)) return "The agent step needs unique T3 MCP server names.";
+  if (existing === null) {
+    return selected.some((name) => !Object.hasOwn(servers, name) || !servers[name]?.enabled)
+      ? "The agent step selects an MCP server that is missing or disabled in the target project's settings."
+      : undefined;
+  }
+  const recorded = existing.toolOverrides?.mcpServerAllowlist;
+  return recorded === undefined ||
+    recorded.length !== selected.length ||
+    !selected.every((name) => recorded.includes(name))
+    ? "The existing agent thread has a different MCP server allowlist."
+    : undefined;
 }
 
 export const AgentTurn = Schema.Struct({
@@ -67,7 +94,7 @@ export type AgentResult = typeof AgentResult.Type;
 /** What a continued thread says to options that only shape a new one. */
 export const launchOnContinue = new WorkflowAgentError({
   reason:
-    "`workspace`, `runtimeMode` and `interactionMode` shape a new thread. A continued `thread` keeps how it started.",
+    "`workspace`, `runtimeMode`, `interactionMode` and `mcpServerAllowlist` shape a new thread. A continued `thread` keeps how it started.",
 });
 
 /** A project named by its folder instead of its id. */

@@ -39,6 +39,7 @@ import {
   launchOnContinue,
   WorkflowAgentError,
   WorkflowAgents,
+  workflowMcpScopeError,
 } from "./WorkflowAgents.ts";
 import { noteReference } from "./runReferences.ts";
 import { type IssueAddress, linkedPullRequestReferences, WorkflowForge } from "./WorkflowForge.ts";
@@ -205,6 +206,14 @@ const make = Effect.gen(function* () {
       }
       const projectId = yield* projectIdOf(input.project);
       const defaults = yield* projectDefaults(projectId);
+      const mcpServerAllowlist = input.launch?.mcpServerAllowlist;
+      if (mcpServerAllowlist !== undefined) {
+        const existing = yield* threads
+          .getThreadShell(ThreadId.make(id))
+          .pipe(Effect.mapError(failed("Could not read the agent's thread")));
+        const reason = workflowMcpScopeError(mcpServerAllowlist, defaults.mcpServers, existing);
+        if (reason !== undefined) return yield* new WorkflowAgentError({ reason });
+      }
       const modelSelection: ModelSelection | undefined =
         input.model === undefined
           ? (resolveNewThreadModelSelection({
@@ -236,6 +245,7 @@ const make = Effect.gen(function* () {
           runtimeMode: input.launch?.runtimeMode ?? defaults.defaultRuntimeMode,
           interactionMode: input.launch?.interactionMode ?? "default",
           workspaceStrategy: input.launch?.workspace ?? { type: "root" },
+          ...(mcpServerAllowlist === undefined ? {} : { toolOverrides: { mcpServerAllowlist } }),
           initialMessage: { messageId, text: input.prompt, attachments: [], ...outputSchema },
           createdBy: "system",
           creationSource: "server",

@@ -2682,6 +2682,39 @@ it.effect(
     }),
 );
 
+it.effect(
+  "ProviderSessionManagerV2 sends only the workflow thread's configured MCP servers to its adapter",
+  () =>
+    Effect.gen(function* () {
+      const transport = {
+        type: "http" as const,
+        url: "https://notes.invalid/mcp",
+        headers: [{ name: "Authorization", value: "Bearer fixture-a", sensitive: true }],
+      };
+      const captured = yield* runBrowserAccessScenario({
+        enableAgentBrowserAccess: false,
+        projectOverride: false,
+        toolOverrides: { mcpServerAllowlist: ["notes-a"] },
+        mcpServers: {
+          "notes-a": { enabled: true, transport },
+          "newly-added": {
+            enabled: true,
+            transport: {
+              ...transport,
+              headers: [{ name: "Authorization", value: "Bearer fixture-b", sensitive: true }],
+            },
+          },
+        },
+      });
+      assert.isDefined(captured);
+      assert.deepEqual(
+        captured?.tools?.servers.map((server) => server.name),
+        ["notes-a"],
+      );
+      assert.notInclude(JSON.stringify(captured?.tools), "fixture-b");
+    }),
+);
+
 it.effect("ProviderSessionManagerV2 honors a project browser-access opt-out", () =>
   Effect.gen(function* () {
     const captured = yield* runBrowserAccessScenario({

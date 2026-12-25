@@ -63,13 +63,25 @@ function switchesEqual(
   );
 }
 
-/** Equal overrides whatever their key order; absent and empty read alike. */
+/** Equal overrides whatever their key order; absent and empty switches read alike.
+ * An absent MCP allowlist is unrestricted; an empty one allows no T3-managed servers. */
+function allowlistsEqual(
+  left: ReadonlyArray<string> | undefined,
+  right: ReadonlyArray<string> | undefined,
+): boolean {
+  if (left === undefined || right === undefined) return left === right;
+  const names = new Set(left);
+  const other = new Set(right);
+  return names.size === other.size && [...names].every((name) => other.has(name));
+}
 export function threadToolOverridesEqual(
   left: ThreadToolOverrides | undefined,
   right: ThreadToolOverrides | undefined,
 ): boolean {
   return (
-    switchesEqual(left?.mcpServers, right?.mcpServers) && switchesEqual(left?.skills, right?.skills)
+    switchesEqual(left?.mcpServers, right?.mcpServers) &&
+    switchesEqual(left?.skills, right?.skills) &&
+    allowlistsEqual(left?.mcpServerAllowlist, right?.mcpServerAllowlist)
   );
 }
 
@@ -83,11 +95,24 @@ export function applyThreadToolOverrides<Tools extends EffectiveTools>(
 ): Tools {
   const servers = overrides?.mcpServers ?? {};
   const skills = overrides?.skills ?? {};
-  if (Object.keys(servers).length === 0 && Object.keys(skills).length === 0) return effective;
+  const allowlist = overrides?.mcpServerAllowlist;
+  if (
+    Object.keys(servers).length === 0 &&
+    Object.keys(skills).length === 0 &&
+    allowlist === undefined
+  )
+    return effective;
   const mcpServers = Object.fromEntries(
     Object.entries(effective.mcpServers).map(([name, server]) => [
       name,
-      Object.hasOwn(servers, name) ? { ...server, enabled: servers[name]! } : server,
+      allowlist !== undefined
+        ? {
+            ...server,
+            enabled: server.enabled && allowlist.includes(name) && servers[name] !== false,
+          }
+        : Object.hasOwn(servers, name)
+          ? { ...server, enabled: servers[name]! }
+          : server,
     ]),
   ) as Tools["mcpServers"];
   const disabledSkills = mergeProjectDisabledSkills(
@@ -95,4 +120,17 @@ export function applyThreadToolOverrides<Tools extends EffectiveTools>(
     Object.fromEntries(Object.entries(skills).map(([name, on]) => [name, !on])),
   );
   return { ...effective, mcpServers, disabledSkills };
+}
+
+/** A workflow thread's explicit choice applies only to it; a new worker gets no
+ * T3-managed MCP servers until an owner explicitly selects them for that thread.
+ * Other thread switches keep their existing inheritance. */
+export function childThreadToolOverrides(overrides: ThreadToolOverrides): ThreadToolOverrides;
+export function childThreadToolOverrides(overrides: undefined): undefined;
+export function childThreadToolOverrides(
+  overrides: ThreadToolOverrides | undefined,
+): ThreadToolOverrides | undefined {
+  return overrides?.mcpServerAllowlist === undefined
+    ? overrides
+    : { ...overrides, mcpServerAllowlist: [] };
 }

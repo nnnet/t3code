@@ -540,6 +540,40 @@ it.effect("a worker launched by a thread starts with that thread's tool override
   ),
 );
 
+it.effect("a worker cannot inherit a workflow thread's scoped MCP servers", () =>
+  Effect.scoped(
+    Effect.gen(function* () {
+      const launched: Array<ThreadLaunch.ThreadLaunchInput> = [];
+      const toolOverrides = {
+        mcpServerAllowlist: ["github"],
+        mcpServers: { github: true },
+        skills: { "grill-me": false },
+      };
+      const { projectId, modelSelection, call } = yield* clientLaunchHarness({
+        runtimeModeCeiling: "full-access",
+        launched,
+        callerThread: {
+          ...liveThreadShell(ThreadId.make("thread:bot"), {
+            runtimeMode: "full-access",
+            interactionMode: "default",
+            activeRunId: RunId.make("run:bot"),
+          }),
+          projectId: ProjectId.make("project:client-target"),
+          providerInstanceId: ProviderInstanceId.make("claudeAgent"),
+          modelSelection: {
+            instanceId: ProviderInstanceId.make("claudeAgent"),
+            model: "claude-opus",
+          },
+          toolOverrides,
+        },
+      });
+      yield* call("t3_thread_launch", { projectId, title: "Worker", modelSelection });
+
+      expect(launched[0]?.toolOverrides).toEqual({ ...toolOverrides, mcpServerAllowlist: [] });
+    }),
+  ),
+);
+
 it.effect("a launch with a model its provider does not advertise creates no thread", () =>
   Effect.scoped(
     Effect.gen(function* () {

@@ -146,6 +146,12 @@ export type DisabledSkills = typeof DisabledSkills.Type;
 export const DisabledSkillsProjectOverride = Schema.Record(TrimmedNonEmptyString, Schema.Boolean);
 export type DisabledSkillsProjectOverride = typeof DisabledSkillsProjectOverride.Type;
 
+export const McpServerAllowlist = Schema.Array(McpServerName).check(
+  Schema.makeFilter(
+    (names) => new Set(names).size === names.length || "MCP server names must be unique.",
+  ),
+);
+
 /**
  * A thread's own switches, by name. `true` turns a server or skill on for the
  * thread even where settings have it off; `false` turns it off. An absent
@@ -153,6 +159,9 @@ export type DisabledSkillsProjectOverride = typeof DisabledSkillsProjectOverride
  * skipped: a thread switches servers, it never defines one.
  */
 export const ThreadToolOverrides = Schema.Struct({
+  /** Restrict T3-managed MCP servers to these names. An empty list selects none.
+   * Absent follows the usual switches. A list never enables a server settings disabled. */
+  mcpServerAllowlist: Schema.optionalKey(McpServerAllowlist),
   mcpServers: Schema.optionalKey(Schema.Record(TrimmedNonEmptyString, Schema.Boolean)),
   skills: Schema.optionalKey(Schema.Record(TrimmedNonEmptyString, Schema.Boolean)),
 });

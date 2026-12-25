@@ -1,4 +1,5 @@
-import type { McpServerConfig } from "@t3tools/contracts/agentTools";
+import * as Schema from "effect/Schema";
+import { McpServerAllowlist, type McpServerConfig } from "@t3tools/contracts/agentTools";
 import { AuthProvidersManageScope, AuthSettingsWriteScope } from "@t3tools/contracts/auth";
 import { ProjectId } from "@t3tools/contracts/baseSchemas";
 import {
@@ -8,9 +9,15 @@ import {
 } from "@t3tools/contracts/settings";
 import { describe, expect, it } from "vite-plus/test";
 
-import { applyThreadToolOverrides } from "./agentTools.ts";
+import {
+  applyThreadToolOverrides,
+  childThreadToolOverrides,
+  threadToolOverridesEqual,
+} from "./agentTools.ts";
 import { resolveProjectSettings } from "./projectSettings.ts";
 import { applyServerSettingsPatch } from "./serverSettings.ts";
+
+const isMcpServerAllowlist = Schema.is(McpServerAllowlist);
 
 const projectId = ProjectId.make("project-a");
 
@@ -107,6 +114,31 @@ describe("thread tool overrides", () => {
       disabledSkills: ["grill-me"],
       mcpServers: { linear, supabase: { ...supabase, enabled: false } },
     });
+  });
+  it("uses a closed allowlist, without enabling disabled or newly configured servers", () => {
+    const scoped = { mcpServerAllowlist: ["supabase", "linear"], mcpServers: { linear: true } };
+    expect(
+      applyThreadToolOverrides(
+        { ...effective, mcpServers: { ...effective.mcpServers, fresh: supabase } },
+        scoped,
+      ).mcpServers,
+    ).toEqual({
+      linear: { ...linear, enabled: false },
+      supabase,
+      fresh: { ...supabase, enabled: false },
+    });
+    expect(applyThreadToolOverrides(effective, { mcpServerAllowlist: [] }).mcpServers).toEqual({
+      linear: effective.mcpServers.linear,
+      supabase: { ...supabase, enabled: false },
+    });
+    expect(threadToolOverridesEqual(undefined, { mcpServerAllowlist: [] })).toBe(false);
+    expect(
+      threadToolOverridesEqual(scoped, { ...scoped, mcpServerAllowlist: ["linear", "supabase"] }),
+    ).toBe(true);
+    expect(childThreadToolOverrides(scoped)).toEqual({ ...scoped, mcpServerAllowlist: [] });
+    expect(isMcpServerAllowlist(["supabase", "supabase"])).toBe(false);
+    expect(isMcpServerAllowlist(["https://example.com/token"])).toBe(false);
+    expect(isMcpServerAllowlist(["t3-code"])).toBe(false);
   });
 });
 

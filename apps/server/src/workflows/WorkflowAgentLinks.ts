@@ -193,6 +193,11 @@ export const make = Effect.gen(function* () {
     requestId: string,
     here: EnvironmentId,
   ) {
+    if (input.launch?.mcpServerAllowlist !== undefined) {
+      return yield* new WorkflowAgentError({
+        reason: "An MCP server allowlist is not supported on linked environments.",
+      });
+    }
     if (links.disabled !== undefined) {
       return yield* new WorkflowAgentError({ reason: links.disabled });
     }

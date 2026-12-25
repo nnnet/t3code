@@ -39,7 +39,12 @@ import {
   workflow,
   type WorkflowDefinition,
 } from "./workflow.ts";
-import { type AgentResult, WorkflowAgentError, WorkflowAgents } from "./WorkflowAgents.ts";
+import {
+  type AgentResult,
+  WorkflowAgentError,
+  WorkflowAgents,
+  workflowMcpScopeError,
+} from "./WorkflowAgents.ts";
 import WorkflowsMigration from "../persistence/Migrations/110_Workflows.ts";
 import WorkflowSkippedRunsMigration from "../persistence/Migrations/113_WorkflowSkippedRuns.ts";
 import * as ServerSettings from "../serverSettings.ts";
@@ -349,6 +354,27 @@ const family = [
           Effect.map(start(kid, { mode: "finish" }, { key: `spawned/${key}` }), (run) => run.runId),
         ),
       ),
+  ),
+  workflow("scoped-pair", { version: 1, payload: Schema.Struct({}), returns: Schema.String }, () =>
+    Effect.map(
+      Effect.all(
+        [
+          agent("left", { brief: "Left.", project: "p1", mcpServerAllowlist: ["notes-a"] }),
+          agent("right", { brief: "Right.", project: "p1", mcpServerAllowlist: ["notes-b"] }),
+        ],
+        { concurrency: 2 },
+      ),
+      ([left, right]) => `${left.value} ${right.value}`,
+    ),
+  ),
+  workflow("scoped-continue", { version: 1, payload: Schema.Struct({}) }, () =>
+    Effect.asVoid(
+      agent("continue", {
+        brief: "Do work.",
+        thread: { threadId: "existing" },
+        mcpServerAllowlist: ["other"],
+      }),
+    ),
   ),
   /** Two agents at once, the second with a minute to finish. */
   workflow("pair", { version: 1, payload: Schema.Struct({}), returns: Schema.String }, () =>
@@ -1583,6 +1609,66 @@ it.effect("a cancelled run ends, and two steps with one name pause their run", (
   }).pipe(Effect.provide(NodeServices.layer), Effect.scoped),
 );
 
+it("validates a named MCP selection on launch and compares only its persisted names on replay", () => {
+  const settings = { notes: { enabled: true }, off: { enabled: false } };
+  assert.isUndefined(workflowMcpScopeError(["notes"], settings, null));
+  assert.isUndefined(workflowMcpScopeError([], settings, null));
+  assert.isString(workflowMcpScopeError(["unknown"], settings, null));
+  assert.isString(workflowMcpScopeError(["off"], settings, null));
+  assert.isString(workflowMcpScopeError(["notes", "notes"], settings, null));
+  const existing = { toolOverrides: { mcpServerAllowlist: ["notes"] } };
+  assert.isUndefined(workflowMcpScopeError(["notes"], {}, existing));
+  assert.isString(workflowMcpScopeError(["other"], settings, existing));
+  assert.isString(workflowMcpScopeError(["notes"], settings, {}));
+});
+
+it.effect("refuses a new MCP selection when continuing an existing thread", () =>
+  Effect.gen(function* () {
+    const { boot } = yield* harness();
+    yield* boot(
+      Effect.gen(function* () {
+        const workflows = yield* Workflows.Workflows;
+        const { runId } = yield* workflows.start(
+          "scoped-continue",
+          {},
+          { idempotencyKey: "continue" },
+        );
+        const paused = yield* workflows.waitFor(runId, status("paused"));
+        assert.include(paused.detail ?? "", "mcpServerAllowlist");
+        assert.include(paused.detail ?? "", "keeps how it started");
+      }),
+    );
+  }).pipe(Effect.provide(NodeServices.layer), Effect.scoped),
+);
+
+it.effect("passes separate MCP allowlists through restart and retry", () =>
+  Effect.gen(function* () {
+    const { boot, agents } = yield* harness();
+    const runId = yield* boot(
+      Effect.gen(function* () {
+        const workflows = yield* Workflows.Workflows;
+        const { runId } = yield* workflows.start("scoped-pair", {}, { idempotencyKey: "scoped-1" });
+        const left = yield* agents.started(runId, "left/0");
+        const right = yield* agents.started(runId, "right/0");
+        assert.deepStrictEqual(left.launch?.mcpServerAllowlist, ["notes-a"]);
+        assert.deepStrictEqual(right.launch?.mcpServerAllowlist, ["notes-b"]);
+        yield* agents.end(runId, "right/0", { reply: "B" });
+        return runId;
+      }),
+    );
+    yield* boot(
+      Effect.gen(function* () {
+        const workflows = yield* Workflows.Workflows;
+        yield* agents.end(runId, "left/0", { ending: "failed", detail: "retry" });
+        const retry = yield* agents.started(runId, "left/1");
+        assert.deepStrictEqual(retry.launch?.mcpServerAllowlist, ["notes-a"]);
+        yield* agents.end(runId, "left/1", { reply: "A" });
+        assert.equal((yield* workflows.waitFor(runId, status("completed"))).result, "A B");
+      }),
+    );
+  }).pipe(Effect.provide(NodeServices.layer), Effect.scoped),
+);
+
 it.effect(
   "an agent returns checked data, a person answers, and a later step continues the thread",
   () =>
@@ -1605,6 +1691,7 @@ it.effect(
           const write = yield* agents.started(runId, "write/0");
           assert.equal(write.project, "p1");
           assert.equal(write.thread, undefined);
+          assert.isUndefined(write.launch);
           assert.deepStrictEqual(
             [write.outputSchema?.required, write.outputSchema?.additionalProperties],
             [["branch"], false],

@@ -262,6 +262,27 @@ it.effect("starts a thread there by the project's folder, with the step's key as
   }),
 );
 
+it.effect("refuses a scoped step before contacting a linked environment", () =>
+  Effect.gen(function* () {
+    const there = peer({});
+    const error = yield* Effect.provide(
+      Effect.flatMap(WorkflowAgentLinks.make, (links) =>
+        links
+          .start(
+            { ...input, launch: { mcpServerAllowlist: [] } },
+            "env-b",
+            "workflow:k",
+            EnvironmentId.make("env-a"),
+          )
+          .pipe(Effect.flip),
+      ),
+      there.layer,
+    );
+    assert.include(error.reason, "not supported on linked environments");
+    assert.deepStrictEqual(there.calls, []);
+  }),
+);
+
 it.effect("registers a folder that is not a project there yet", () =>
   Effect.gen(function* () {
     for (const [projectPath, title] of [

@@ -1,4 +1,5 @@
 // The steps that involve someone else: an agent that returns data, and a person who answers.
+import { McpServerAllowlist } from "@t3tools/contracts/agentTools";
 import * as Clock from "effect/Clock";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
@@ -38,6 +39,8 @@ export interface AgentThread {
   /** The linked environment it is in. Absent for this one. */
   readonly environment?: string | undefined;
 }
+
+const isMcpServerAllowlist = Schema.is(McpServerAllowlist);
 
 const CORRECTIONS = 2;
 
@@ -84,6 +87,7 @@ const AGENT_OPTIONS = [
   "workspace",
   "runtimeMode",
   "interactionMode",
+  "mcpServerAllowlist",
 ];
 
 // What only shapes a new thread: a continued one keeps its project, machine, model and modes.
@@ -95,6 +99,7 @@ const NEW_THREAD_OPTIONS = [
   "workspace",
   "runtimeMode",
   "interactionMode",
+  "mcpServerAllowlist",
 ] as const;
 
 /** What the engine needs to see one turn of an agent step through to its end. */
@@ -215,6 +220,16 @@ const attempt = Effect.fn("workflow.agent")(function* <A, I>(
       );
     }
   }
+  if (
+    options.mcpServerAllowlist !== undefined &&
+    !isMcpServerAllowlist(options.mcpServerAllowlist)
+  ) {
+    return yield* Effect.die(
+      new Error(
+        `agent("${name}") needs an array of unique T3 MCP server names in \`mcpServerAllowlist\`.`,
+      ),
+    );
+  }
   const run = yield* claim(name);
   const agents = yield* WorkflowAgents;
   const outputSchema =
@@ -238,12 +253,14 @@ const attempt = Effect.fn("workflow.agent")(function* <A, I>(
   const launch: AgentLaunch | undefined =
     options.workspace === undefined &&
     options.runtimeMode === undefined &&
-    options.interactionMode === undefined
+    options.interactionMode === undefined &&
+    options.mcpServerAllowlist === undefined
       ? undefined
       : {
           workspace: options.workspace,
           runtimeMode: options.runtimeMode,
           interactionMode: options.interactionMode,
+          mcpServerAllowlist: options.mcpServerAllowlist,
         };
   // What the agent's thread touches, its issue and the pull requests it links, is this step's.
   const touches = stepReferences(run.store, run.runId, name);

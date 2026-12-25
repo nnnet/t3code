@@ -1,3 +1,4 @@
+import { childThreadToolOverrides } from "@t3tools/shared/agentTools";
 import { graphemePrefix } from "@t3tools/shared/graphemes";
 
 import {
@@ -4020,7 +4021,7 @@ const make = Effect.gen(function* () {
                   worktreePath: parent.thread.worktreePath,
                   ...(parent.thread.toolOverrides === undefined
                     ? {}
-                    : { toolOverrides: parent.thread.toolOverrides }),
+                    : { toolOverrides: childThreadToolOverrides(parent.thread.toolOverrides) }),
                   ...(parent.thread.linkOrigin === undefined
                     ? {}
                     : { linkOrigin: parent.thread.linkOrigin }),
